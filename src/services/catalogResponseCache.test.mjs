@@ -2,6 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   CATALOG_REQUEST_TIMEOUT_MS,
+  fetchCatalogProductPage,
+  fetchCatalogProductPageGroup,
   fetchCachedCatalogResponse,
   invalidateCatalogProductResponses,
   readCachedCatalogResponse,
@@ -38,6 +40,65 @@ test('does not cache failed catalog responses', async () => {
     (error) => error.status === 503 && /503/.test(error.message),
   )
   assert.equal(readCachedCatalogResponse(url), null)
+})
+
+test('retries a transient server error once for a catalog product page', async () => {
+  const url = `https://catalog.test/products?retry=${Date.now()}`
+  let requestCount = 0
+  const fetchImpl = async () => {
+    requestCount += 1
+    if (requestCount === 1) return { ok: false, status: 503 }
+    return { ok: true, json: async () => ({ data: ['product'] }) }
+  }
+
+  assert.deepEqual(await fetchCatalogProductPage(url, { fetchImpl }), { data: ['product'] })
+  assert.equal(requestCount, 2)
+})
+
+test('does not retry non-server errors for catalog product pages', async () => {
+  const url = `https://catalog.test/products?no-retry=${Date.now()}`
+  let requestCount = 0
+  const fetchImpl = async () => {
+    requestCount += 1
+    return { ok: false, status: 400 }
+  }
+
+  await assert.rejects(fetchCatalogProductPage(url, { fetchImpl }), (error) => error.status === 400)
+  assert.equal(requestCount, 1)
+})
+
+test('caches a group of catalog pages from one larger response', async () => {
+  const url = `https://catalog.test/products?page=1&limit=20&group=${Date.now()}`
+  let requestCount = 0
+  const fetchImpl = async (requestUrl) => {
+    requestCount += 1
+    const params = new URL(requestUrl).searchParams
+    const page = Number(params.get('page'))
+    const limit = Number(params.get('limit'))
+    const firstId = (page - 1) * limit + 1
+    const data = Array.from({ length: Math.min(limit, 123 - firstId + 1) }, (_, index) => ({
+      id: firstId + index,
+    }))
+    return { ok: true, json: async () => ({ data, total: 123, page, limit }) }
+  }
+
+  const firstPage = await fetchCatalogProductPageGroup(url, { fetchImpl })
+  const secondPageUrl = url.replace('page=1', 'page=2')
+  const secondPage = await fetchCatalogProductPageGroup(secondPageUrl, {
+    fetchImpl: async () => {
+      throw new Error('Expected the page to be cached')
+    },
+  })
+  const sixthPageUrl = url.replace('page=1', 'page=6')
+  const sixthPage = await fetchCatalogProductPageGroup(sixthPageUrl, { fetchImpl })
+
+  assert.deepEqual(firstPage.data.map((product) => product.id), Array.from({ length: 20 }, (_, index) => index + 1))
+  assert.deepEqual(secondPage.data.map((product) => product.id), Array.from({ length: 20 }, (_, index) => index + 21))
+  assert.deepEqual(sixthPage.data.map((product) => product.id), Array.from({ length: 20 }, (_, index) => index + 101))
+  assert.equal(firstPage.total, 123)
+  assert.equal(secondPage.page, 2)
+  assert.equal(sixthPage.page, 6)
+  assert.equal(requestCount, 2)
 })
 
 test('expires cached catalog responses', async () => {

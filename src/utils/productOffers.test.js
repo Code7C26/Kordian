@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { filterProductOffers, getProductOffers, getProductPrice } from './productOffers.js'
+import {
+  filterEnPriceProducts,
+  filterProductOffers,
+  getProductOffers,
+  getProductPrice,
+} from './productOffers.js'
 
 test('counts the primary store offer when there are no alternative stores', () => {
   const offers = getProductOffers({
@@ -65,6 +70,22 @@ test('falls back to the product price when no valid offer is available', () => {
   assert.equal(getProductPrice({ currentPrice: 2850 }, []), 2850)
   assert.equal(getProductPrice({ currentPrice: 0, price: 1990 }, []), 1990)
   assert.equal(getProductPrice({}, []), 0)
+})
+
+test('excludes classified and dynamically discounted offers from the En precio results', () => {
+  const regularProduct = { id: 1, status: 'EN_PRECIO', offers: [{ price: 100, supermarket: 'Disco' }] }
+  const classifiedOffer = { id: 2, status: 'OFERTA', offers: [{ price: 100, supermarket: 'Disco' }] }
+  const liveDiscoOffer = {
+    id: 3,
+    status: 'EN_PRECIO',
+    primaryOffer: { price: 90, listPrice: 120, supermarket: 'Disco' },
+    otherStores: [],
+  }
+
+  assert.deepEqual(
+    filterEnPriceProducts([regularProduct, classifiedOffer, liveDiscoOffer]),
+    [regularProduct],
+  )
 })
 
 test('excludes the phantom stores from the two-percent Serenisima milk comparison', () => {

@@ -1,5 +1,5 @@
 const MAX_DISCO_PROMOTION_BATCH_SIZE = 20
-const DEFAULT_DISCO_PROMOTION_CONCURRENCY = 4
+const DEFAULT_DISCO_PROMOTION_CONCURRENCY = 8
 
 class InvalidDiscoPromotionBatchError extends Error {
   constructor(message) {
@@ -26,11 +26,14 @@ function normalizeEans(eans) {
 
 async function fetchDiscoPromotionBatch(
   eans,
-  { fetchPromotion, concurrency = DEFAULT_DISCO_PROMOTION_CONCURRENCY } = {},
+  { fetchPromotion, concurrency = DEFAULT_DISCO_PROMOTION_CONCURRENCY, sourceUrls = {} } = {},
 ) {
   if (typeof fetchPromotion !== 'function') throw new TypeError('fetchPromotion must be a function')
 
   const normalizedEans = normalizeEans(eans)
+  const sourceUrlByEan = sourceUrls && typeof sourceUrls === 'object' && !Array.isArray(sourceUrls)
+    ? sourceUrls
+    : {}
   const safeConcurrency = Number.isSafeInteger(concurrency) && concurrency > 0
     ? concurrency
     : DEFAULT_DISCO_PROMOTION_CONCURRENCY
@@ -41,7 +44,11 @@ async function fetchDiscoPromotionBatch(
       const index = nextIndex++
       const ean = normalizedEans[index]
       try {
-        results[index] = { ean, status: 'ready', promotion: await fetchPromotion(ean) }
+        results[index] = {
+          ean,
+          status: 'ready',
+          promotion: await fetchPromotion(ean, sourceUrlByEan[ean]),
+        }
       } catch (error) {
         results[index] = { ean, status: 'error', error }
       }

@@ -162,7 +162,7 @@ const priceStatusBootstrapScope = process.env.PRICE_STATUS_BOOTSTRAP_SCOPE || 'a
 if (!['all', 'pending-scale-artifacts'].includes(priceStatusBootstrapScope)) {
   throw new Error(`Unsupported PRICE_STATUS_BOOTSTRAP_SCOPE: ${priceStatusBootstrapScope}`)
 }
-const catalogSortVersion = '2026-10-26-global-sort-v1'
+const catalogSortVersion = '2026-11-29-exclusive-status-v1'
 const catalogPageCache = createCatalogPageCache()
 const productTranslationService = createProductTranslationService({
   serviceUrl: process.env.TRANSLATION_SERVICE_URL,
@@ -2563,6 +2563,7 @@ app.post('/products/disco-promotions-preview', discoPromotionIpRateLimit, async 
   try {
     const results = await fetchDiscoPromotionBatch(req.body?.eans, {
       fetchPromotion: fetchDiscoPromotion,
+      sourceUrls: req.body?.sourceUrls,
     })
     const failedEans = results.filter(({ error }) => error).map(({ ean }) => ean)
     if (failedEans.length) {

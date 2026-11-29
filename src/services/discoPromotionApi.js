@@ -19,11 +19,16 @@ export function createDiscoPromotionClient({
     return entry.result
   }
 
-  function requestBatch(eans, url) {
+  function requestBatch(eans, url, sourceUrls) {
     return fetchImpl(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ eans }),
+      body: JSON.stringify({
+        eans,
+        sourceUrls: Object.fromEntries(eans
+          .filter((ean) => sourceUrls.has(ean))
+          .map((ean) => [ean, sourceUrls.get(ean)])),
+      }),
       signal: AbortSignal.timeout(PROMOTION_REQUEST_TIMEOUT_MS),
     }).then(async (response) => {
       const payload = await response.json().catch(() => ({}))
@@ -33,18 +38,28 @@ export function createDiscoPromotionClient({
     }).catch((error) => new Map(eans.map((ean) => [ean, { ean, status: 'error', error }])))
   }
 
-  async function fetchPromotions(eans, url) {
+  async function fetchPromotions(eans, url, { sourceUrls = {} } = {}) {
     if (!Array.isArray(eans)) throw new TypeError('eans must be an array')
     if (!url) throw new TypeError('url is required')
     const normalizedEans = [...new Set(eans.map((ean) => String(ean || '').replace(/\D/g, '')))]
     if (normalizedEans.some((ean) => !/^\d{8,14}$/.test(ean))) {
       throw new TypeError('Every EAN must contain between 8 and 14 digits')
     }
+    const sourceUrlByEan = new Map(normalizedEans
+      .map((ean) => [
+        ean,
+        sourceUrls instanceof Map
+          ? sourceUrls.get(ean)
+          : sourceUrls && typeof sourceUrls === 'object'
+            ? sourceUrls[ean]
+            : undefined,
+      ])
+      .filter(([, sourceUrl]) => typeof sourceUrl === 'string' && sourceUrl.length > 0))
 
     const missingEans = normalizedEans.filter((ean) => !getCached(ean) && !inFlight.has(ean))
     for (let offset = 0; offset < missingEans.length; offset += 20) {
       const batch = missingEans.slice(offset, offset + 20)
-      const batchPromise = requestBatch(batch, url)
+      const batchPromise = requestBatch(batch, url, sourceUrlByEan)
       for (const ean of batch) {
         const resultPromise = batchPromise.then((results) => (
           results.get(ean) || { ean, status: 'error', error: new Error('Missing promotion result') }

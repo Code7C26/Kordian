@@ -3,6 +3,7 @@ import { X, Store, Calendar, Info, LoaderCircle, MapPin, Minus, TriangleAlert } 
 import { formatCurrency } from '../utils/formatters';
 import { getProductOffers } from '../utils/productOffers';
 import { apiUrl } from '../config/api.js';
+import { fetchDiscoPromotions } from '../services/discoPromotionApi.js';
 import { ProductImage } from './ProductImage';
 import { customerApiFetch } from '../config/api.js';
 import { useLanguage, useProductNameTranslator } from '../contexts/LanguageContext.jsx';
@@ -41,7 +42,7 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
     || product?.sourceUrl
     || '',
   );
-  const discoEan = String(product?.ean || '');
+  const discoEan = String(product?.ean || '').replace(/\D/g, '');
   const promotionKey = discoOffer
     && discoSourceUrl
     && discoEan
@@ -63,30 +64,32 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
       return undefined;
     }
 
-    const controller = new AbortController();
+    let active = true;
     setDiscoPromotionCheck({ key: promotionKey, status: 'loading', promotion: null });
 
-    fetch(apiUrl('/products/disco-promotion-preview'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ean: discoEan }),
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        const payload = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
-        return payload.promotion || null;
+    fetchDiscoPromotions(
+      [discoEan],
+      apiUrl('/products/disco-promotions-preview'),
+      { sourceUrls: { [discoEan]: discoSourceUrl } },
+    )
+      .then(([result]) => {
+        if (result?.status !== 'ready') {
+          throw result?.error || new Error('No se pudo verificar la promoción de Disco');
+        }
+        return result.promotion || null;
       })
       .then((promotion) => {
-        setDiscoPromotionCheck({ key: promotionKey, status: 'ready', promotion });
+        if (active) setDiscoPromotionCheck({ key: promotionKey, status: 'ready', promotion });
       })
       .catch((error) => {
-        if (error.name === 'AbortError') return;
+        if (!active) return;
         console.error('No se pudo verificar la promoción de Disco:', error);
         setDiscoPromotionCheck({ key: promotionKey, status: 'error', promotion: null });
       });
 
-    return () => controller.abort();
+    return () => {
+      active = false;
+    };
   }, [
     promotionKey,
     discoSourceUrl,
@@ -292,10 +295,6 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
                 const hasComparison = displayStores.length > 1 && !promotionConditionsUnknown;
                 const isCheapest = hasComparison && index === 0;
                 const isMostExpensive = hasComparison && index === displayStores.length - 1;
-                const isDiscoStore = String(store.supermarket || store.storeName || '').trim().toLowerCase() === 'disco';
-                const discoPriceUnavailable = isDiscoStore
-                  && promotionKey
-                  && ['loading', 'error'].includes(activePromotionCheck.status);
                 const diffFromCheapest = hasComparison ? (store.price || 0) - (cheapestStore.price || 0) : 0;
                 const basketQuantity = getBasketQuantity?.(product, store) || 0;
                 return (
@@ -338,31 +337,21 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
                       {hasComparison && !isCheapest && <span className="text-xs text-rose-600 dark:text-rose-400 font-semibold">+{formatCurrency(diffFromCheapest)}</span>}
                       <div className="flex items-center gap-3">
                         <div className="text-right">
-                          {discoPriceUnavailable
-                            ? <span
-                              role="status"
-                              aria-label={t(activePromotionCheck.status === 'loading' ? 'Verificando precio de Disco...' : 'Precio no verificado')}
-                              className="text-xl font-black text-stone-900 dark:text-white"
-                            >
-                              —
-                            </span>
-                            : <>
-                              {Number(store.listPrice) > Number(store.price) && (
-                                <p className="text-xs text-stone-500 line-through">
-                                  {formatCurrency(store.listPrice)}
-                                </p>
-                              )}
-                              <span className={`text-xl font-black ${isCheapest ? 'text-emerald-700 dark:text-emerald-400' : isMostExpensive ? 'text-rose-600 dark:text-rose-400' : 'text-stone-900 dark:text-white'}`}>
-                                {formatCurrency(store.price || 0)}
-                              </span>
-                            </>}
+                          {Number(store.listPrice) > Number(store.price) && (
+                            <p className="text-xs text-stone-500 line-through">
+                              {formatCurrency(store.listPrice)}
+                            </p>
+                          )}
+                          <span className={`text-xl font-black ${isCheapest ? 'text-emerald-700 dark:text-emerald-400' : isMostExpensive ? 'text-rose-600 dark:text-rose-400' : 'text-stone-900 dark:text-white'}`}>
+                            {formatCurrency(store.price || 0)}
+                          </span>
                         </div>
                         <div className="ml-2 flex items-center gap-1">
                           {onRemoveFromBasket && (
                             <button
                               type="button"
                               onClick={() => onRemoveFromBasket(product, store)}
-                              disabled={!basketQuantity || discoPriceUnavailable}
+                              disabled={!basketQuantity}
                               className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-sky-600 text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-40"
                               title={t('Quitar una unidad de la canasta')}
                               aria-label={`${t('Quitar una unidad de la canasta')}: ${displayName}`}
@@ -373,7 +362,6 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
                           {onAddToBasket && <button
                             type="button"
                             onClick={() => onAddToBasket(product, store)}
-                            disabled={discoPriceUnavailable}
                             className="inline-flex h-8 w-8 items-center justify-center rounded-md bg-sky-600 text-sm font-bold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-40"
                             title={t('Agregar esta oferta a la canasta')}
                             aria-label={`${t('Agregar esta oferta a la canasta')}: ${displayName}`}

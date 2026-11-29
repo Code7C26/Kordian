@@ -46,6 +46,13 @@ export function getProductPrice(product = {}, offers = []) {
   return 0
 }
 
+export function isDiscountedOffer(offer = {}) {
+  const price = Number(offer.price ?? offer.cash_price ?? offer.cashPrice ?? 0)
+  const listPrice = Number(offer.listPrice ?? offer.list_price ?? 0)
+  return Number.isFinite(price) && price > 0
+    && Number.isFinite(listPrice) && listPrice > price
+}
+
 export function getProductOffers(product = {}) {
   const primaryStore = product.primaryStore
   const primaryPrice = Number(product.currentPrice ?? primaryStore?.price ?? primaryStore?.cash_price ?? 0)
@@ -77,4 +84,12 @@ export function getProductOffers(product = {}) {
       supermarket: offer.supermarket || offer.supermarket_name || offer.storeName || offer.name,
     }))
     .sort((first, second) => first.price - second.price)
+}
+
+export function isProductOnOffer(product = {}, offers = getProductOffers(product)) {
+  return product.status === 'OFERTA' || offers.some(isDiscountedOffer)
+}
+
+export function filterEnPriceProducts(products = []) {
+  return products.filter((product) => !isProductOnOffer(product))
 }

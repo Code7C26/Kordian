@@ -31,6 +31,22 @@ test('deduplicates EANs and limits concurrent promotion lookups', async () => {
   ])
 })
 
+test('passes the known source product URL to the promotion fetcher', async () => {
+  const ean = '7896004009162'
+  const sourceUrl = 'https://www.disco.com.ar/papas-pringles/p'
+  let receivedSourceUrl
+
+  await fetchDiscoPromotionBatch([ean], {
+    fetchPromotion: async (_ean, url) => {
+      receivedSourceUrl = url
+      return null
+    },
+    sourceUrls: { [ean]: sourceUrl },
+  })
+
+  assert.equal(receivedSourceUrl, sourceUrl)
+})
+
 test('rejects invalid and oversized promotion batches', async () => {
   const fetchPromotion = async () => null
 
