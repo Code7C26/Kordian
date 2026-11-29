@@ -1,5 +1,5 @@
 
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSelectedCity } from './contexts/SelectedCityContext.jsx';
 import { useCustomerAuth } from './contexts/CustomerAuthContext.jsx';
 import { useLanguage } from './contexts/LanguageContext.jsx';
@@ -14,11 +14,11 @@ import { getTotalPages, getVisiblePageNumbers } from './utils/pagination.js';
 import { buildProductsQuery } from './utils/catalogQuery.js';
 import { hasActiveCatalogFilters, resetCatalogFilters } from './utils/catalogFilters.js';
 import { isValidCatalogProduct } from './utils/validCatalogProducts.js';
-import { CATALOG_REQUEST_TIMEOUT_MS, fetchCachedCatalogResponse } from './services/catalogResponseCache.js';
+import { CATALOG_PAGE_GROUP_SIZE, CATALOG_REQUEST_TIMEOUT_MS, fetchCachedCatalogResponse, fetchCatalogProductPageGroup, readCachedCatalogResponse } from './services/catalogResponseCache.js';
 import { readStoredCategories, storeCategories } from './services/categoryStorageCache.js'
 import { fetchProductAnalyses, fetchProductAnalysis } from './services/analysisApi.js';
 import { resolveSelectedAnalysisProduct } from './utils/priceExplanationPresentation.js';
-import { filterProductOffers, getProductPrice } from './utils/productOffers.js';
+import { filterEnPriceProducts, filterProductOffers, getProductPrice, isDiscountedOffer } from './utils/productOffers.js';
 import { applyDiscoPromotionToProduct } from './utils/discoPromotionDisplay.js';
 import { fetchDiscoPromotions } from './services/discoPromotionApi.js';
 import { Heart, Search, SlidersHorizontal, ChevronRight, RotateCcw, ArrowLeft, Tag, ThumbsUp, AlertTriangle, Loader2, ChevronDown, ArrowDownAZ, ArrowDownWideNarrow, ArrowUpWideNarrow, Percent } from 'lucide-react';
@@ -191,6 +191,7 @@ export default function App() {
   const [catalogTotal, setCatalogTotal] = useState(0)
   const [catalogTotalLoaded, setCatalogTotalLoaded] = useState(false)
   const [isLoadingProducts, setIsLoadingProducts] = useState(true)
+  const [isNavigatingProductPages, setIsNavigatingProductPages] = useState(false)
   const [catalogLoadError, setCatalogLoadError] = useState(null)
   const [analysisLoadState, setAnalysisLoadState] = useState('idle')
   const [catalogRefreshKey, setCatalogRefreshKey] = useState(0)
@@ -203,6 +204,8 @@ export default function App() {
   const analysisRequests = useRef(new Map())
   const pendingStatusRefreshAttempts = useRef(0)
   const [productsPage, setProductsPage] = useState(1)
+  const lastCatalogPage = useRef(null)
+  const hasLoadedCatalogProducts = useRef(false)
   const productsPageSize = 20
   const initialSearchParams = new URLSearchParams(location.search)
   const [searchHistory, setSearchHistory] = useState(() => {
@@ -235,6 +238,7 @@ export default function App() {
   const [loginNotice, setLoginNotice] = useState(null);
   const [favoritesOnlyView, setFavoritesOnlyView] = useState(false);
   const updateFilters = (updater) => {
+    setIsNavigatingProductPages(false)
     setProductsPage(1)
     setFilters(updater)
   }
@@ -278,11 +282,16 @@ export default function App() {
 
   useEffect(() => {
     const params = new URLSearchParams(location.search);
+    setIsNavigatingProductPages(
+      location.pathname === '/buscar' && hasLoadedCatalogProducts.current,
+    )
     const routePage = Number(params.get('page'))
     setProductsPage(
       location.pathname === '/buscar' && Number.isSafeInteger(routePage) && routePage > 0
         ? routePage
-        : 1,
+        : location.pathname === '/'
+          ? lastCatalogPage.current || 1
+          : 1,
     )
     setViewMode(
       location.pathname === '/buscar'
@@ -393,9 +402,10 @@ export default function App() {
     }
     setFavoritesOnlyView(false)
     setViewMode('products')
+    setIsNavigatingProductPages(hasLoadedCatalogProducts.current)
     const discoveryPage = query
       ? 1
-      : getDiscoveryPage(catalogTotal, productsPageSize)
+      : lastCatalogPage.current || getDiscoveryPage(catalogTotal, productsPageSize)
     setProductsPage(discoveryPage)
     navigate(query
       ? `/buscar?q=${encodeURIComponent(query)}`
@@ -450,7 +460,6 @@ export default function App() {
     let searchTimer
     const bypassProductCache = lastCatalogRefreshKey.current !== catalogRefreshKey
     lastCatalogRefreshKey.current = catalogRefreshKey
-    setIsLoadingProducts(true)
     setCatalogLoadError(null)
     const loadData = async () => {
       const requestTimeout = setTimeout(() => {
@@ -458,6 +467,7 @@ export default function App() {
       }, CATALOG_REQUEST_TIMEOUT_MS)
       try {
         if (viewMode === 'categories') {
+          setIsLoadingProducts(true)
           const categoriesPromise = catalogReferenceCache.current
             ? Promise.resolve(catalogReferenceCache.current.categories)
             : fetchCachedCatalogResponse(CATEGORIES_URL, {
@@ -509,6 +519,10 @@ export default function App() {
           favoriteIds: favoriteIdsKey ? favoriteIdsKey.split(',') : [],
           maxPrice: filters.maxPrice,
         })
+        const productsUrl = apiUrl(`/products?${query.toString()}`)
+        setIsLoadingProducts(
+          bypassProductCache || readCachedCatalogResponse(productsUrl) === null,
+        )
         const referencesPromise = catalogReferenceCache.current
           ? Promise.resolve(catalogReferenceCache.current)
           : Promise.all([
@@ -524,7 +538,26 @@ export default function App() {
             catalogReferenceCache.current = references
             return references
           })
-        const productsResponsePromise = fetchCachedCatalogResponse(apiUrl(`/products?${query.toString()}`), {
+        referencesPromise
+          .then((references) => {
+            if (!mounted) return
+            storeCategories(CATEGORIES_URL, references.categories)
+            setCategories(references.categories)
+            setTaxonomy(references.taxonomy)
+            setStoresList(references.supermarkets
+              .filter((supermarket) => supermarket?.name?.trim())
+              .map((supermarket) => ({
+                id: supermarket.id || supermarket.name,
+                name: supermarket.name.trim(),
+                image: supermarket.image || '',
+              })))
+          })
+          .catch((error) => {
+            if (mounted && error.name !== 'AbortError') {
+              console.error('Error loading catalog reference data', error)
+            }
+          })
+        const productsResponsePromise = fetchCatalogProductPageGroup(productsUrl, {
           signal: controller.signal,
           bypassCache: bypassProductCache,
         })
@@ -578,10 +611,7 @@ export default function App() {
           })
           .catch(() => null)
 
-        const [productsResponse, references] = await Promise.all([
-          productsResponsePromise,
-          referencesPromise,
-        ])
+        const productsResponse = await productsResponsePromise
 
         if (!mounted) return
 
@@ -591,9 +621,7 @@ export default function App() {
           ? pageData.length
           : Number(pagePayload?.total ?? pageData.length)
         const validProducts = pageData.filter((product) => isValidCatalogProduct(product))
-        const { categories: cats, taxonomy: taxonomyData, supermarkets } = references
-        storeCategories(CATEGORIES_URL, cats)
-        setCategories(cats)
+        const supermarkets = catalogReferenceCache.current?.supermarkets || []
         const supermarketImages = new Map((supermarkets || []).map((supermarket) => [supermarket.name, supermarket.image]))
         const enriched = validProducts.map((product) => {
           const offers = filterProductOffers(product, product.offers || [])
@@ -614,8 +642,10 @@ export default function App() {
             ? offers.reduce((sum, offer) => sum + offer.price, 0) / offers.length
             : Number(product.avgMarketPrice || 0)
           const discoPromotionEan = String(product.ean || '').replace(/\D/g, '')
-          const hasDiscoOffer = offers.some((offer) => offer.supermarket.trim().toLowerCase() === 'disco')
-          const shouldCheckDiscoPromotion = hasDiscoOffer && /^\d{8,14}$/.test(discoPromotionEan)
+          const discoOffer = offers.find((offer) => offer.supermarket.trim().toLowerCase() === 'disco')
+          const shouldCheckDiscoPromotion = discoOffer
+            && !isDiscountedOffer(discoOffer)
+            && /^\d{8,14}$/.test(discoPromotionEan)
           return {
             ...product,
             brand: product.brand || product.brands?.name || '',
@@ -640,16 +670,20 @@ export default function App() {
             otherStores: offers.filter((offer) => offer !== primary),
             unit: product.unit || '',
             discoPromotionEan: shouldCheckDiscoPromotion ? discoPromotionEan : '',
+            discoPromotionSourceUrl: shouldCheckDiscoPromotion
+              ? discoOffer.source_url || discoOffer.sourceUrl || ''
+              : '',
             discoPromotionStatus: shouldCheckDiscoPromotion ? 'loading' : 'idle',
             discoPromotion: null,
           }
         })
 
-        setTaxonomy(taxonomyData || [])
         setProducts(enriched)
         setCatalogTotal(total)
         setCatalogTotalLoaded(true)
         setCatalogLoadError(null)
+        lastCatalogPage.current = productsPage
+        hasLoadedCatalogProducts.current = true
         void productAnalysisPromise
           .then((batch) => {
             if (!mounted || !batch) return
@@ -712,7 +746,10 @@ export default function App() {
             }))
           }
 
-          fetchDiscoPromotions(discoPromotionEans, apiUrl('/products/disco-promotions-preview'))
+          const sourceUrls = Object.fromEntries(enriched
+            .filter((product) => product.discoPromotionEan && product.discoPromotionSourceUrl)
+            .map((product) => [product.discoPromotionEan, product.discoPromotionSourceUrl]))
+          fetchDiscoPromotions(discoPromotionEans, apiUrl('/products/disco-promotions-preview'), { sourceUrls })
             .then(applyPromotionResults)
             .catch((error) => {
               if (promotionRequestId !== discoPromotionRequestId.current) return
@@ -733,7 +770,10 @@ export default function App() {
         setStoresList([])
       } finally {
         clearTimeout(requestTimeout)
-        if (mounted) setIsLoadingProducts(false)
+        if (mounted) {
+          setIsLoadingProducts(false)
+          setIsNavigatingProductPages(false)
+        }
       }
     }
 
@@ -915,7 +955,9 @@ export default function App() {
     setBasket([]);
   };
 
-  const filteredProducts = products
+  const filteredProducts = filters.priceStatus === 'EN_PRECIO'
+    ? filterEnPriceProducts(products)
+    : products
   const favoriteIds = useMemo(() => new Set(favorites.map(String)), [favorites])
   const favoriteProducts = useMemo(
     () => filteredProducts.filter((product) => favoriteIds.has(String(product.id))),
@@ -935,8 +977,8 @@ export default function App() {
     () => filteredProducts,
     [filteredProducts],
   );
-  const prefetchProductPage = (page) => {
-    if (page < 1 || page > totalPages || Math.abs(page - productsPage) !== 1) return
+  const prefetchProductPage = useCallback((page) => {
+    if (page < 1 || page > totalPages || page === productsPage) return
     const query = buildProductsQuery({
       page,
       limit: productsPageSize,
@@ -950,13 +992,44 @@ export default function App() {
       favoriteIds: favoriteIdsKey ? favoriteIdsKey.split(',') : [],
       maxPrice: filters.maxPrice,
     })
-    fetchCachedCatalogResponse(apiUrl(`/products?${query.toString()}`))
+    fetchCatalogProductPageGroup(apiUrl(`/products?${query.toString()}`))
       .catch((error) => {
         if (error.name !== 'AbortError') {
           console.error('Could not prefetch an adjacent catalog page', { page, error })
         }
       })
+  }, [
+    favoriteIdsKey,
+    favoritesOnlyView,
+    filters.category,
+    filters.maxPrice,
+    filters.priceStatus,
+    filters.searchQuery,
+    filters.store,
+    filters.subcategory,
+    productsPage,
+    productsPageSize,
+    sortBy,
+    totalPages,
+  ])
+
+  const navigateProductPage = (page) => {
+    const nextPage = Math.min(totalPages, Math.max(1, page))
+    if (nextPage === productsPage) return
+    setIsNavigatingProductPages(true)
+    setProductsPage(nextPage)
   }
+
+  useEffect(() => {
+    if (viewMode !== 'products' || isLoadingProducts || catalogLoadError || !products.length) return
+    prefetchProductPage(productsPage - 1)
+    prefetchProductPage(productsPage + 1)
+    const pagesPerGroup = Math.floor(CATALOG_PAGE_GROUP_SIZE / productsPageSize)
+    const nextGroupPage = Math.ceil(productsPage / pagesPerGroup) * pagesPerGroup + 1
+    if (productsPage >= nextGroupPage - 1 && nextGroupPage !== productsPage + 1) {
+      prefetchProductPage(nextGroupPage)
+    }
+  }, [catalogLoadError, isLoadingProducts, prefetchProductPage, products.length, productsPage, viewMode])
 
   useEffect(() => {
     if (productsPage > totalPages) {
@@ -1298,7 +1371,7 @@ export default function App() {
                 type="button"
                  onClick={() => updateFilters((prev) => ({ ...prev, priceStatus: 'todos' }))}
                  aria-pressed={filters.priceStatus === 'todos'}
-                 className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-colors ${filters.priceStatus === 'todos' ? 'border-stone-300 bg-stone-100 text-stone-700 dark:border-stone-600 dark:bg-stone-700 dark:text-stone-200' : 'border-stone-200 bg-white text-stone-600 hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300 dark:hover:bg-stone-800'}`}
+                 className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs transition-all duration-150 ${filters.priceStatus === 'todos' ? 'border-stone-400 bg-stone-100 font-semibold text-stone-900 shadow-sm ring-1 ring-stone-300 dark:border-stone-500 dark:bg-stone-700 dark:text-white dark:ring-stone-600' : 'border-stone-200 bg-white font-medium text-stone-600 hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-300 dark:hover:bg-stone-800'}`}
                >
                  {t('Todos')}
                </button>
@@ -1306,7 +1379,7 @@ export default function App() {
                  type="button"
                  onClick={() => updateFilters((prev) => ({ ...prev, priceStatus: 'OFERTA' }))}
                  aria-pressed={filters.priceStatus === 'OFERTA'}
-                 className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-colors ${filters.priceStatus === 'OFERTA' ? 'border-emerald-300 bg-emerald-100 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950/80 dark:text-emerald-200' : 'border-emerald-100 bg-emerald-50 text-emerald-700 hover:border-emerald-200 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-950/80'}`}
+                 className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs transition-all duration-150 ${filters.priceStatus === 'OFERTA' ? 'border-emerald-400 bg-emerald-100 font-semibold text-emerald-900 shadow-sm ring-1 ring-emerald-300 dark:border-emerald-600 dark:bg-emerald-950/80 dark:text-emerald-200 dark:ring-emerald-800' : 'border-emerald-100 bg-emerald-50 font-medium text-emerald-700 hover:border-emerald-200 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300 dark:hover:bg-emerald-950/80'}`}
               >
                 <Tag className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('En oferta')}
@@ -1315,7 +1388,7 @@ export default function App() {
                 type="button"
                 onClick={() => updateFilters((prev) => ({ ...prev, priceStatus: 'EN_PRECIO' }))}
                 aria-pressed={filters.priceStatus === 'EN_PRECIO'}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-colors ${filters.priceStatus === 'EN_PRECIO' ? 'border-sky-300 bg-sky-100 text-sky-800 dark:border-sky-800 dark:bg-sky-950/80 dark:text-sky-200' : 'border-sky-100 bg-sky-50 text-sky-700 hover:border-sky-200 hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300 dark:hover:bg-sky-950/80'}`}
+                className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs transition-all duration-150 ${filters.priceStatus === 'EN_PRECIO' ? 'border-sky-400 bg-sky-100 font-semibold text-sky-900 shadow-sm ring-1 ring-sky-300 dark:border-sky-600 dark:bg-sky-950/80 dark:text-sky-200 dark:ring-sky-800' : 'border-sky-100 bg-sky-50 font-medium text-sky-700 hover:border-sky-200 hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/50 dark:text-sky-300 dark:hover:bg-sky-950/80'}`}
               >
                 <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('En precio')}
@@ -1324,7 +1397,7 @@ export default function App() {
                 type="button"
                 onClick={() => updateFilters((prev) => ({ ...prev, priceStatus: 'INFLADO' }))}
                 aria-pressed={filters.priceStatus === 'INFLADO'}
-                className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs font-medium transition-colors ${filters.priceStatus === 'INFLADO' ? 'border-rose-300 bg-rose-100 text-rose-800 dark:border-rose-800 dark:bg-rose-950/80 dark:text-rose-200' : 'border-rose-100 bg-rose-50 text-rose-700 hover:border-rose-200 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300 dark:hover:bg-rose-950/80'}`}
+                className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1 text-xs transition-all duration-150 ${filters.priceStatus === 'INFLADO' ? 'border-rose-400 bg-rose-100 font-semibold text-rose-900 shadow-sm ring-1 ring-rose-300 dark:border-rose-600 dark:bg-rose-950/80 dark:text-rose-200 dark:ring-rose-800' : 'border border-rose-100 bg-rose-50 font-medium text-rose-700 hover:border-rose-200 hover:bg-rose-100 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300 dark:hover:bg-rose-950/80'}`}
               >
                 <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('Inflado')}
@@ -1380,7 +1453,7 @@ export default function App() {
             </div>
           ) : (
             <>
-              {isLoadingProducts && (
+              {isLoadingProducts && !isNavigatingProductPages && (
                 <p className="flex items-center gap-2 text-sm font-semibold text-sky-700 dark:text-sky-300" role="status" aria-live="polite">
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                   {t('Actualizando resultados…')}
@@ -1412,7 +1485,7 @@ export default function App() {
                     type="button"
                     onPointerEnter={() => prefetchProductPage(productsPage - 1)}
                     onFocus={() => prefetchProductPage(productsPage - 1)}
-                    onClick={() => setProductsPage((page) => Math.max(1, page - 1))}
+                    onClick={() => navigateProductPage(productsPage - 1)}
                     disabled={productsPage === 1}
                     className="rounded-lg border border-stone-200 bg-white px-3 py-2 text-xs font-bold text-stone-700 disabled:cursor-not-allowed disabled:opacity-40 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200"
                   >
@@ -1424,7 +1497,7 @@ export default function App() {
                       type="button"
                       onPointerEnter={() => prefetchProductPage(page)}
                       onFocus={() => prefetchProductPage(page)}
-                      onClick={() => setProductsPage(page)}
+                      onClick={() => navigateProductPage(page)}
                       className={`min-w-10 rounded-lg border px-3 py-2 text-xs font-bold ${productsPage === page ? 'border-sky-600 bg-sky-600 text-white' : 'border-stone-200 bg-white text-stone-700 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200'}`}
                     >
                       {page}
@@ -1434,7 +1507,7 @@ export default function App() {
                     type="button"
                     onPointerEnter={() => prefetchProductPage(productsPage + 1)}
                     onFocus={() => prefetchProductPage(productsPage + 1)}
-                    onClick={() => setProductsPage((page) => Math.min(totalPages, page + 1))}
+                    onClick={() => navigateProductPage(productsPage + 1)}
                     disabled={productsPage === totalPages}
                     className="rounded-lg border border-stone-200 bg-white px-3 py-2 text-xs font-bold text-stone-700 disabled:cursor-not-allowed disabled:opacity-40 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200"
                   >

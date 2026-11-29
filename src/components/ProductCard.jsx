@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { BarChart3, Flag, Heart, ShoppingBag } from 'lucide-react';
 import { formatCurrency } from '../utils/formatters';
-import { getProductOffers } from '../utils/productOffers';
+import { getProductOffers, isProductOnOffer } from '../utils/productOffers';
 import { ProductImage } from './ProductImage';
 import { useLanguage, useProductNameTranslator } from '../contexts/LanguageContext.jsx';
 import { SupermarketLogo } from './SupermarketLogo.jsx'
@@ -21,19 +21,14 @@ export function ProductCard({
   const displayName = translateProductName(product.name);
   const [selectedOfferId, setSelectedOfferId] = useState(null);
   const isPriceStatusPending = Boolean(product.priceStatusPending);
-  const isOffer = !isPriceStatusPending && product.status === 'OFERTA';
-  const isInflated = !isPriceStatusPending && (product.status === 'INFLADO' || product.status === 'AUMENTO_ATIPICO');
-  const statusLabel = isPriceStatusPending
-    ? t('Analizando...')
-    : isOffer
+  const sortedStores = getProductOffers(product);
+  const isOffer = isProductOnOffer(product, sortedStores);
+  const isInflated = !isOffer && !isPriceStatusPending && (product.status === 'INFLADO' || product.status === 'AUMENTO_ATIPICO');
+  const statusLabel = isOffer
     ? t('En oferta')
     : isInflated
       ? t('Inflado')
-      : product.status === 'INFORMACION_INSUFICIENTE' || !product.status
-        ? t('Información insuficiente')
-        : t('En precio');
-
-  const sortedStores = getProductOffers(product);
+      : t('En precio');
 
   const defaultOfferId = sortedStores[0]?.id || null;
 
@@ -45,7 +40,6 @@ export function ProductCard({
 
   const selectedOffer = sortedStores.find((store) => store.id === selectedOfferId) || sortedStores[0] || null;
   const primaryOffer = sortedStores[0] || null;
-  const discoPriceUnavailable = ['loading', 'error'].includes(product.discoPromotionStatus);
   const getOfferToAdd = () => {
     const best = sortedStores.length ? sortedStores[0] : null;
     return best
@@ -59,7 +53,6 @@ export function ProductCard({
   };
 
   const handleAddToBasket = () => {
-    if (['loading', 'error'].includes(product.discoPromotionStatus)) return
     const offerToAdd = getOfferToAdd();
     onAddToBasket(product, offerToAdd);
     setJustAdded(true);
@@ -136,26 +129,20 @@ export function ProductCard({
         </div>
 
         <div className="bg-stone-50 dark:bg-stone-900/60 p-3 rounded-xl border border-stone-200/50 dark:border-stone-800/80 space-y-1">
-          {!discoPriceUnavailable && Number(primaryOffer?.listPrice) > Number(primaryOffer?.price) && (
+          {Number(primaryOffer?.listPrice) > Number(primaryOffer?.price) && (
             <p className="text-xs text-stone-500 line-through">
               {t('Precio regular:')} {formatCurrency(primaryOffer.listPrice)}
             </p>
           )}
           <div className="flex items-baseline justify-between">
-            <span
-              className="text-2xl font-black text-stone-900 dark:text-white tracking-tight"
-              role={discoPriceUnavailable ? 'status' : undefined}
-              aria-label={discoPriceUnavailable
-                ? t(product.discoPromotionStatus === 'loading' ? 'Verificando precio de Disco...' : 'Precio no verificado')
-                : undefined}
-            >
-              {discoPriceUnavailable ? '—' : formatCurrency(primaryOffer?.price || product.currentPrice)}
+            <span className="text-2xl font-black text-stone-900 dark:text-white tracking-tight">
+              {formatCurrency(primaryOffer?.price || product.currentPrice)}
             </span>
-            {!discoPriceUnavailable && <SupermarketLogo
+            <SupermarketLogo
               name={primaryOffer?.supermarket || product.primaryStore?.name || t('Sin supermercado')}
               image={primaryOffer?.image || product.primaryStore?.image}
               className="h-8 max-w-[38%]"
-            />}
+            />
           </div>
         </div>
 
@@ -171,14 +158,13 @@ export function ProductCard({
           <div className="flex min-w-0 gap-1.5">
             <button
               onClick={handleAddToBasket}
-              disabled={discoPriceUnavailable}
               className={`h-11 min-w-0 flex-1 flex items-center justify-center gap-1 px-2 rounded-xl text-xs font-bold transition-[background-color,box-shadow,transform] duration-200 ease-out cursor-pointer whitespace-nowrap active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-stone-800 ${
                 justAdded
                   ? 'bg-white text-sky-700 border border-sky-300 shadow-md dark:bg-stone-100 dark:text-sky-800'
                   : isInBasket
                   ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-xs hover:shadow-md'
                   : 'bg-sky-600 hover:bg-sky-500 text-white shadow-xs hover:shadow-md'
-              } disabled:cursor-not-allowed disabled:opacity-50`}
+              }`}
             >
               <ShoppingBag className={`w-3.5 h-3.5 shrink-0 transition-transform duration-200 ${isInBasket ? 'scale-105' : ''}`} />
               <span>{t(isInBasket ? 'Agregado ✓' : '+ Canasta')}</span>

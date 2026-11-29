@@ -4,6 +4,19 @@ import {
   applyDiscoPromotionToOffers,
   applyDiscoPromotionToProduct,
 } from './discoPromotionDisplay.js'
+import { isDiscountedOffer, isProductOnOffer } from './productOffers.js'
+
+test('recognizes a supermarket offer from its current and reference prices', () => {
+  assert.equal(isDiscountedOffer({ cash_price: 90, list_price: 120 }), true)
+  assert.equal(isDiscountedOffer({ price: 120, listPrice: 120 }), false)
+  assert.equal(isDiscountedOffer({ price: 130, listPrice: 120 }), false)
+})
+
+test('preserves offer labels while analysis is pending and recognizes discounted stores', () => {
+  assert.equal(isProductOnOffer({ status: 'OFERTA', priceStatusPending: true }, []), true)
+  assert.equal(isProductOnOffer({ status: 'EN_PRECIO' }, [{ price: 90, listPrice: 120 }]), true)
+  assert.equal(isProductOnOffer({ status: 'EN_PRECIO' }, [{ price: 90, listPrice: 90 }]), false)
+})
 
 test('uses the verified Disco promotion and reference price for displayed offers', () => {
   const offers = [

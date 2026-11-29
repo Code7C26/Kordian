@@ -664,7 +664,7 @@ export function createDiscoPromotionFetcher({
   const cache = new Map()
   const inFlight = new Map()
 
-  return async function fetchDiscoPromotion(ean) {
+  return async function fetchDiscoPromotion(ean, sourceUrl) {
     const normalizedEan = String(ean || '').replace(/\D/g, '')
     if (!/^\d{8,14}$/.test(normalizedEan)) throw new InvalidDiscoPromotionRequestError('El EAN no es válido')
 
@@ -674,29 +674,34 @@ export function createDiscoPromotionFetcher({
     if (inFlight.has(key)) return inFlight.get(key)
 
     const request = (async () => {
-      const params = new URLSearchParams({
-        fq: `alternateIds_Ean:${normalizedEan}`,
-        _from: '0',
-        _to: '49',
-      })
-      const lookupResponse = await fetchImpl(`${DISCO_API_URL}?${params}`, {
-        headers: { Accept: 'application/json' },
-        redirect: 'error',
-        signal: AbortSignal.timeout(8000),
-      })
-      if (!lookupResponse.ok) throw new Error(`Disco respondió con HTTP ${lookupResponse.status}`)
-      const products = await lookupResponse.json()
-      const item = (Array.isArray(products) ? products : []).find((product) => (
-        Array.isArray(product.items)
-        && product.items.some((productItem) => (
-          String(productItem.ean || '').replace(/\D/g, '') === normalizedEan
+      let url
+      if (sourceUrl) {
+        url = normalizeDiscoProductUrl(sourceUrl)
+      } else {
+        const params = new URLSearchParams({
+          fq: `alternateIds_Ean:${normalizedEan}`,
+          _from: '0',
+          _to: '49',
+        })
+        const lookupResponse = await fetchImpl(`${DISCO_API_URL}?${params}`, {
+          headers: { Accept: 'application/json' },
+          redirect: 'error',
+          signal: AbortSignal.timeout(8000),
+        })
+        if (!lookupResponse.ok) throw new Error(`Disco respondió con HTTP ${lookupResponse.status}`)
+        const products = await lookupResponse.json()
+        const item = (Array.isArray(products) ? products : []).find((product) => (
+          Array.isArray(product.items)
+          && product.items.some((productItem) => (
+            String(productItem.ean || '').replace(/\D/g, '') === normalizedEan
+          ))
         ))
-      ))
-      if (!item?.link) {
-        throw new InvalidDiscoPromotionRequestError('No se encontró la ficha de Disco para el EAN indicado')
+        if (!item?.link) {
+          throw new InvalidDiscoPromotionRequestError('No se encontró la ficha de Disco para el EAN indicado')
+        }
+        url = normalizeDiscoProductUrl(item.link)
       }
 
-      const url = normalizeDiscoProductUrl(item.link)
       const response = await fetchImpl(url, {
         headers: { Accept: 'text/html' },
         redirect: 'error',
@@ -720,8 +725,8 @@ export function createDiscoPromotionFetcher({
 
 const fetchCachedDiscoPromotion = createDiscoPromotionFetcher()
 
-export function fetchDiscoPromotion(ean) {
-  return fetchCachedDiscoPromotion(ean)
+export function fetchDiscoPromotion(ean, sourceUrl) {
+  return fetchCachedDiscoPromotion(ean, sourceUrl)
 }
 
 async function fetchDiscoPage({ query = '', from = 0, to = 49 } = {}) {

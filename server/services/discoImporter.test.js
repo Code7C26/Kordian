@@ -942,6 +942,25 @@ test('resolves the canonical Disco page from EAN and caches the result', async (
   assert.equal(requestedUrls[1], 'https://www.disco.com.ar/papas-pringles/p')
 })
 
+test('uses a known canonical product URL to skip the EAN lookup request', async () => {
+  const requestedUrls = []
+  const fetchPromotion = createDiscoPromotionFetcher({
+    fetchImpl: async (url) => {
+      requestedUrls.push(String(url))
+      return { ok: true, text: async () => promotionHtml() }
+    },
+    now: () => Date.parse('2026-11-03T12:00:00Z'),
+  })
+
+  const promotion = await fetchPromotion(
+    '7896004009162',
+    'https://www.disco.com.ar/papas-pringles/p?utm_source=catalog',
+  )
+
+  assert.equal(promotion.promotionPrice, 3300)
+  assert.deepEqual(requestedUrls, ['https://www.disco.com.ar/papas-pringles/p'])
+})
+
 test('rejects invalid EANs and noncanonical product URLs returned by Disco', async () => {
   let fetchCount = 0
   const invalidEanFetcher = createDiscoPromotionFetcher({

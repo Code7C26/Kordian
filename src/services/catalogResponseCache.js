@@ -1,9 +1,11 @@
 const DEFAULT_TTL_MS = 30_000
 export const CATALOG_REQUEST_TIMEOUT_MS = 65_000
+export const CATALOG_PAGE_GROUP_SIZE = 40
 const MAX_ENTRIES = 40
 const responses = new Map()
 const pendingRequests = new Map()
 let productResponseGeneration = 0
+const RETRYABLE_PRODUCT_STATUSES = new Set([500, 502, 503, 504])
 
 function isProductCatalogUrl(url) {
   return String(url).split('?')[0].endsWith('/products')
@@ -103,4 +105,74 @@ export function fetchCachedCatalogResponse(url, {
   }
 
   return raceWithAbort(request.promise, signal)
+}
+
+export async function fetchCatalogProductPage(url, options = {}) {
+  try {
+    return await fetchCachedCatalogResponse(url, options)
+  } catch (error) {
+    if (!isProductCatalogUrl(url)
+      || !RETRYABLE_PRODUCT_STATUSES.has(Number(error?.status))
+      || options.signal?.aborted) {
+      throw error
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    return fetchCachedCatalogResponse(url, options)
+  }
+}
+
+export async function fetchCatalogProductPageGroup(url, options = {}) {
+  const requestedUrl = new URL(url, globalThis.location?.origin || 'http://catalog.local')
+  const requestedPage = Math.max(1, Math.floor(Number(requestedUrl.searchParams.get('page')) || 1))
+  const requestedLimit = Math.max(1, Math.floor(Number(requestedUrl.searchParams.get('limit')) || 20))
+  const pagesPerGroup = Math.floor(CATALOG_PAGE_GROUP_SIZE / requestedLimit)
+  if (pagesPerGroup < 2) return fetchCatalogProductPage(url, options)
+
+  if (!options.bypassCache && readCachedCatalogResponse(url) !== null) {
+    return fetchCachedCatalogResponse(url, options)
+  }
+
+  const groupIndex = Math.floor((requestedPage - 1) / pagesPerGroup)
+  const firstGroupPage = groupIndex * pagesPerGroup + 1
+  const batchUrl = new URL(requestedUrl)
+  batchUrl.searchParams.set('page', String(groupIndex + 1))
+  batchUrl.searchParams.set('limit', String(requestedLimit * pagesPerGroup))
+  const cacheGeneration = productResponseGeneration
+  const payload = await fetchCatalogProductPage(batchUrl.toString(), options)
+  if (!payload || !Array.isArray(payload.data)) return payload
+
+  const total = Number.isFinite(Number(payload.total))
+    ? Number(payload.total)
+    : payload.data.length
+  const totalPages = Math.ceil(total / requestedLimit)
+  const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS
+  let requestedPagePayload = null
+
+  for (let pageOffset = 0; pageOffset < pagesPerGroup; pageOffset += 1) {
+    const page = firstGroupPage + pageOffset
+    if (page > totalPages) break
+
+    const pagePayload = {
+      ...payload,
+      data: payload.data.slice(pageOffset * requestedLimit, (pageOffset + 1) * requestedLimit),
+      total,
+      page,
+      limit: requestedLimit,
+    }
+    const pageUrl = new URL(requestedUrl)
+    pageUrl.searchParams.set('page', String(page))
+    if (cacheGeneration === productResponseGeneration) {
+      rememberResponse(pageUrl.toString(), pagePayload, ttlMs)
+    }
+    if (page === requestedPage) requestedPagePayload = pagePayload
+  }
+
+  return requestedPagePayload || {
+    ...payload,
+    data: [],
+    total,
+    page: requestedPage,
+    limit: requestedLimit,
+  }
 }
