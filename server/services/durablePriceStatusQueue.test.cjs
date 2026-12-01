@@ -72,6 +72,29 @@ test('enqueue persists only unique IDs through the database RPC', async () => {
   }])
 })
 
+test('backs off idle polling and wakes immediately when work is enqueued', async () => {
+  let claims = 0
+  const queue = createQueue({
+    async rpc(name) {
+      if (name === 'enqueue_product_price_status_refresh') return { data: 1, error: null }
+      if (name === 'claim_product_price_status_refresh') {
+        claims += 1
+        return { data: [], error: null }
+      }
+      throw new Error(`Unexpected RPC ${name}`)
+    },
+  }, async () => {}, { pollIntervalMs: 5, idlePollIntervalMs: 100 })
+
+  queue.start()
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(claims, 1)
+
+  await queue.enqueue([10])
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(claims, 2)
+  queue.stop()
+})
+
 test('notifies after a refreshed status is committed', async () => {
   const savedIds = []
   const queue = createDurablePriceStatusRefreshQueue({
@@ -384,5 +407,9 @@ test('rejects invalid worker settings before starting', () => {
   assert.throws(
     () => createQueue({ rpc() {} }, async () => {}, { leaseSeconds: 10 }),
     /leaseSeconds/,
+  )
+  assert.throws(
+    () => createQueue({ rpc() {} }, async () => {}, { pollIntervalMs: 5000, idlePollIntervalMs: 1000 }),
+    /idlePollIntervalMs/,
   )
 })

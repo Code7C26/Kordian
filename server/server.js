@@ -195,7 +195,6 @@ const freshPriceStatusAnalyzer = createFreshPriceStatusAnalyzer({
   loadComparableProducts: durablePriceStatusQueueEnabled
     ? undefined
     : readLegacyComparableProducts,
-  loadPriceUpdateLogs: durablePriceStatusQueueEnabled ? undefined : loadFreshPriceUpdateLogs,
 })
 const priceStatusQueue = durablePriceStatusQueueEnabled
   ? createDurablePriceStatusRefreshQueue({
@@ -2708,24 +2707,6 @@ app.get('/products', async (req, res) => {
     res.status(500).json({ error: 'Internal server error' })
   }
 })
-
-async function loadFreshPriceUpdateLogs(database, productIds) {
-  const targetIds = new Set(productIds.map(String))
-  const logs = []
-  const pageSize = 500
-  for (let offset = 0; ; offset += pageSize) {
-    const { data, error } = await database
-      .from('price_update_log')
-      .select('updated_at, changes')
-      .order('updated_at', { ascending: true })
-      .range(offset, offset + pageSize - 1)
-    if (error) throw error
-    logs.push(...(data || []))
-    if (!data || data.length < pageSize) break
-  }
-  return logs.filter((log) => Array.isArray(log.changes)
-    && log.changes.some((change) => targetIds.has(String(change.productId))))
-}
 
 async function refreshCurrentPriceStatuses(productIds) {
   const { analyses, unavailableProductIds } = await analyzePriceStatusBatchWithOriginOfferIsolation(
@@ -5847,26 +5828,18 @@ app.get('/shared-lists', customerIpReadRateLimit, requireCustomerAuth, customerR
   try {
     const { data: memberships, error: membershipError } = await analysisWriter
       .from('shared_shopping_list_members')
-      .select('list_id, role, joined_at')
+      .select('role, shared_shopping_lists!inner(id, name, owner_user_id, created_at, updated_at)')
       .eq('user_id', req.customerUser.id)
-      .order('joined_at', { ascending: false })
     if (membershipError) throw membershipError
 
-    const listIds = (memberships || []).map((membership) => membership.list_id)
-    if (!listIds.length) return res.json([])
-
-    const { data: lists, error: listsError } = await analysisWriter
-      .from('shared_shopping_lists')
-      .select('id, name, owner_user_id, created_at, updated_at')
-      .in('id', listIds)
-      .order('updated_at', { ascending: false })
-    if (listsError) throw listsError
-
-    const roleByListId = new Map(memberships.map((membership) => [membership.list_id, membership.role]))
-    return res.json((lists || []).map((list) => ({
-      ...list,
-      role: roleByListId.get(list.id) || 'member',
-    })))
+    const lists = (memberships || [])
+      .map((membership) => {
+        const list = membership.shared_shopping_lists
+        return list ? { ...list, role: membership.role } : null
+      })
+      .filter(Boolean)
+      .sort((left, right) => Date.parse(right.updated_at) - Date.parse(left.updated_at))
+    return res.json(lists)
   } catch (error) {
     console.error('Shared-list fetch failed', error)
     return res.status(503).json({ error: 'No se pudieron cargar las listas. Verifica que la migración de listas compartidas esté aplicada en Supabase.' })
@@ -6067,13 +6040,8 @@ app.get('/shared-lists/:listId', customerIpReadRateLimit, requireCustomerAuth, c
       .map((item) => item.product_id)
       .filter((productId) => productId !== null && productId !== undefined)
       .map(String))]
-    const productNames = [...new Map((items || [])
-      .filter((item) => item.product_id === null || item.product_id === undefined)
-      .map((item) => item.item_name.trim())
-      .filter(Boolean)
-      .map((name) => [normalizeProductName(name), name])).values()]
     const productSelect = 'id, name, image, source, offers(supermarket, cash_price)'
-    const [profilesResult, productsByIdResult, productsByNameResults] = await Promise.all([
+    const [profilesResult, productsByIdResult] = await Promise.all([
       profileUserIds.length
         ? analysisWriter
           .from('customer_profiles')
@@ -6083,28 +6051,12 @@ app.get('/shared-lists/:listId', customerIpReadRateLimit, requireCustomerAuth, c
       productIds.length
         ? analysisWriter.from('products').select(productSelect).in('id', productIds)
         : Promise.resolve({ data: [], error: null }),
-      Promise.all(productNames.map((name) => {
-        const searchName = name.replace(/[%_*]/g, '').trim()
-        return searchName
-          ? analysisWriter
-            .from('products')
-            .select(productSelect)
-            .ilike('name', `%${searchName}%`)
-            .limit(20)
-          : Promise.resolve({ data: [], error: null })
-      })),
     ])
     const { data: profiles, error: profilesError } = profilesResult
     if (profilesError) throw profilesError
     const usernameByUserId = new Map((profiles || []).map((profile) => [profile.user_id, profile.username]))
     if (productsByIdResult.error) throw productsByIdResult.error
-    productsByNameResults.forEach((result) => {
-      if (result.error) throw result.error
-    })
-    const products = [...new Map(
-      [...(productsByIdResult.data || []), ...productsByNameResults.flatMap((result) => result.data || [])]
-        .map((product) => [String(product.id), product]),
-    ).values()]
+    const products = productsByIdResult.data || []
 
     const supermarketNames = [...new Set((products || [])
       .flatMap((product) => (product.offers || []).map((offer) => offer.supermarket))
@@ -6134,19 +6086,6 @@ app.get('/shared-lists/:listId', customerIpReadRateLimit, requireCustomerAuth, c
       }
     })
     const productById = new Map(productDetails.map((product) => [String(product.id), product]))
-    const productsByNormalizedName = new Map()
-    for (const product of productDetails) {
-      const key = normalizeProductName(product.name)
-      const matches = productsByNormalizedName.get(key) || []
-      matches.push(product)
-      productsByNormalizedName.set(key, matches)
-    }
-    const findProductByName = (name) => {
-      const normalizedName = normalizeProductName(name)
-      const exactMatches = productsByNormalizedName.get(normalizedName) || []
-      if (exactMatches.length === 1) return exactMatches[0]
-      return null
-    }
 
     return res.json({
       ...list,
@@ -6162,9 +6101,8 @@ app.get('/shared-lists/:listId', customerIpReadRateLimit, requireCustomerAuth, c
         ...item,
         added_by_username: usernameByUserId.get(item.added_by) || null,
         product: item.product_id
-          ? productById.get(String(item.product_id))
-            || findProductByName(item.item_name)
-          : findProductByName(item.item_name),
+          ? productById.get(String(item.product_id)) || null
+          : null,
       })),
     })
   } catch (error) {
@@ -6214,6 +6152,15 @@ app.post('/shared-lists/:listId/items', customerIpWriteRateLimit, requireCustome
 app.patch('/shared-lists/:listId/items/:itemId', customerIpWriteRateLimit, requireCustomerAuth, customerWriteRateLimit, async (req, res) => {
   const changes = {}
   if (typeof req.body?.isChecked === 'boolean') changes.is_checked = req.body.isChecked
+  if (req.body?.productId !== undefined) {
+    const productId = req.body.productId === null ? null : String(req.body.productId).trim()
+    const isValidProductId = productId === null
+      || (/^[1-9]\d{0,18}$/.test(productId) && BigInt(productId) <= 9223372036854775807n)
+    if (!isValidProductId) {
+      return res.status(400).json({ error: 'El producto seleccionado no es válido.' })
+    }
+    changes.product_id = productId
+  }
   if (req.body?.quantity !== undefined) {
     const quantity = Number(req.body.quantity)
     if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 999) {

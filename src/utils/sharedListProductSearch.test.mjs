@@ -25,8 +25,24 @@ test('falls back to the product catalog when the search endpoint is unavailable'
   assert.deepEqual(result.data, [{ id: 1, name: 'Leche' }])
 })
 
-test('does not hide catalog search errors other than a missing endpoint', async () => {
+test('falls back to the product catalog when the search endpoint is temporarily unavailable', async () => {
   const requestError = Object.assign(new Error('Service unavailable'), { status: 503 })
+  let catalogFallbackCalled = false
+
+  const result = await fetchSharedListCatalogWithFallback(
+    async () => { throw requestError },
+    async () => {
+      catalogFallbackCalled = true
+      return { data: [{ id: 2, name: 'Leche Entera' }] }
+    },
+  )
+
+  assert.equal(catalogFallbackCalled, true)
+  assert.deepEqual(result.data, [{ id: 2, name: 'Leche Entera' }])
+})
+
+test('does not hide client errors from catalog search', async () => {
+  const requestError = Object.assign(new Error('Invalid search'), { status: 400 })
   let catalogFallbackCalled = false
 
   await assert.rejects(

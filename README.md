@@ -42,7 +42,14 @@ Se necesita Node.js, Java 21 y Android SDK con Android SDK Platform 36.
 1. Instalar las dependencias del proyecto con `npm ci`.
 2. Ejecutar `npm run android:build` desde la carpeta raíz.
 3. La APK de depuración se genera en
-   `android/app/build/outputs/apk/debug/app-debug.apk`.
+   `android/app/build/outputs/apk/debug/Ar-Price.apk`. Para preparar la descarga,
+   copiarla en `apks/Ar-Price.apk`.
+
+Para publicar la APK, crear una release de GitHub con la etiqueta `v1.0.2` y
+adjuntar `apks/Ar-Price.apk` con ese mismo nombre. El QR de descarga apunta al
+archivo `Ar-Price.apk` de la última release publicada:
+
+![QR para descargar Ar-Price](./Ar-Price-v1.0.2-QR.svg)
 
 Para abrir el proyecto nativo en Android Studio, ejecutar `npm run android:sync`
 y luego `npm run android:open`. Para cambios posteriores en la aplicación web,

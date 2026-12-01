@@ -10,7 +10,8 @@ export async function fetchSharedListCatalogWithFallback(searchRequest, catalogR
   try {
     return await searchRequest()
   } catch (error) {
-    if (error?.status !== 404) throw error
+    const status = Number(error?.status)
+    if (status !== 404 && ![502, 503, 504].includes(status)) throw error
     return catalogRequest()
   }
 }
