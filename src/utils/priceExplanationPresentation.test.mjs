@@ -18,12 +18,15 @@ test('preserves known zero values', () => {
   assert.equal(formatOptionalPercentage(0), '0.0%')
 })
 
-test('distinguishes loading, failed, and absent analysis', () => {
-  assert.match(getAnalysisLoadMessage(null, 'loading'), /Cargando/)
+test('distinguishes failed and absent analysis without hiding a saved analysis', () => {
   assert.match(getAnalysisLoadMessage(null, 'error'), /No se pudo cargar/)
+  assert.match(getAnalysisLoadMessage({ priceStatusPending: true }, 'error'), /No se pudo cargar/)
   assert.match(getAnalysisLoadMessage(null, 'loaded'), /No hay un análisis disponible/)
   assert.equal(getAnalysisLoadMessage({ analysis: {} }, 'loaded'), null)
-  assert.match(getAnalysisLoadMessage({ priceStatusPending: true }, 'loaded'), /No mostramos un diagnóstico/)
+  assert.equal(getAnalysisLoadMessage({
+    priceStatusPending: true,
+    analysis: { classification: 'OFERTA' },
+  }, 'loaded'), null)
 })
 
 test('hydrates a selected detail product when the analysis request finishes', () => {
@@ -41,7 +44,7 @@ test('hydrates a selected detail product when the analysis request finishes', ()
   assert.equal(resolveSelectedAnalysisProduct(selected, []).analysis, undefined)
 })
 
-test('clears a previously loaded diagnosis when the catalog marks its status stale', () => {
+test('preserves the saved analysis and history while its status refresh is pending', () => {
   const resolved = resolveSelectedAnalysisProduct({
     id: 10,
     status: 'INFLADO',
@@ -54,6 +57,6 @@ test('clears a previously loaded diagnosis when the catalog marks its status sta
   }])
 
   assert.equal(resolved.priceStatusPending, true)
-  assert.equal(resolved.analysis, null)
-  assert.deepEqual(resolved.priceHistory, [])
+  assert.deepEqual(resolved.analysis, { classification: 'INFLADO' })
+  assert.deepEqual(resolved.priceHistory, [{ avgPrice: 100 }])
 })

@@ -4,6 +4,7 @@ import { apiUrl } from '../config/api.js'
 import { useCustomerAuth } from '../contexts/CustomerAuthContext.jsx'
 import { useLanguage, useProductNameTranslator } from '../contexts/LanguageContext.jsx'
 import ClearableSearchInput from '../components/ClearableSearchInput.jsx'
+import { PRODUCTS_PER_PAGE } from '../utils/pagination.js'
 
 async function readPayload(response) {
   const payload = await response.json().catch(() => ({}))
@@ -42,7 +43,7 @@ export default function BusinessCatalogPanel({ onStoreStateChange, adminStoreId 
     }
     onStoreStateChange?.('loading')
 
-    const params = new URLSearchParams({ page: String(page), limit: '40' })
+    const params = new URLSearchParams({ page: String(page), limit: String(PRODUCTS_PER_PAGE) })
     if (search) params.set('search', search)
 
     const requestUrl = realDiscoMode
@@ -75,7 +76,7 @@ export default function BusinessCatalogPanel({ onStoreStateChange, adminStoreId 
             .filter(Boolean)
           setProducts(discoProducts)
           setStoreName('Disco')
-          setHasMore(page * 40 < Number(payload.total || 0))
+          setHasMore(page * PRODUCTS_PER_PAGE < Number(payload.total || 0))
           onStoreStateChange?.('ready', { id: 'disco', name: 'Disco' })
         } else {
           setProducts(payload.products || [])

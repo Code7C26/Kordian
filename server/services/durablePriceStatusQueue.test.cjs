@@ -30,7 +30,7 @@ function createQueue(database, refreshBatch, options = {}) {
 function statusRow(productId) {
   return {
     product_id: String(productId),
-    classification: 'INFORMACION_INSUFICIENTE',
+    classification: 'PRECIO_NORMAL',
     rules_version: 'test-rules',
     price_fingerprint: `fingerprint-${productId}`,
     data_quality: {

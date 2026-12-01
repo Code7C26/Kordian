@@ -5,7 +5,7 @@ const MAX_ENTRIES = 40
 const responses = new Map()
 const pendingRequests = new Map()
 let productResponseGeneration = 0
-const RETRYABLE_PRODUCT_STATUSES = new Set([500, 502, 503, 504])
+const RETRYABLE_PRODUCT_STATUSES = new Set([502, 503, 504])
 
 function isProductCatalogUrl(url) {
   return String(url).split('?')[0].endsWith('/products')
@@ -84,8 +84,12 @@ export function fetchCachedCatalogResponse(url, {
     requestEntry.promise = fetchImpl(url, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) {
-          const error = new Error(`Catalog request failed with status ${response.status}`)
+          const payload = await response.json()
+          const error = new Error(typeof payload?.error === 'string'
+            ? payload.error
+            : `Catalog request failed with status ${response.status}`)
           error.status = response.status
+          error.code = typeof payload?.code === 'string' ? payload.code : null
           throw error
         }
         const payload = await response.json()
@@ -112,6 +116,7 @@ export async function fetchCatalogProductPage(url, options = {}) {
     return await fetchCachedCatalogResponse(url, options)
   } catch (error) {
     if (!isProductCatalogUrl(url)
+      || error?.code === 'CATALOG_QUERY_TIMEOUT'
       || !RETRYABLE_PRODUCT_STATUSES.has(Number(error?.status))
       || options.signal?.aborted) {
       throw error

@@ -10,11 +10,9 @@ export function formatOptionalPercentage(value) {
 }
 
 export function getAnalysisLoadMessage(product, loadState) {
-  if (product?.priceStatusPending || loadState === 'stale') {
-    return 'El análisis está pendiente porque los datos del producto cambiaron. No mostramos un diagnóstico hasta validar la información actual.'
+  if (loadState === 'error') {
+    return 'No se pudo cargar el análisis de precios. Intenta nuevamente más tarde.'
   }
-  if (loadState === 'loading') return 'Cargando análisis de precios…'
-  if (loadState === 'error') return 'No se pudo cargar el análisis de precios. Intenta nuevamente más tarde.'
   if (product?.analysis) return null
   return 'No hay un análisis disponible para este producto.'
 }
@@ -25,20 +23,15 @@ export function resolveSelectedAnalysisProduct(selectedProduct, products) {
     (product) => String(product.id) === String(selectedProduct.id),
   )
   if (!hydratedProduct) return selectedProduct
-  if (hydratedProduct.priceStatusPending) {
-    return {
-      ...selectedProduct,
-      priceStatusPending: true,
-      status: hydratedProduct.status,
-      analysis: null,
-      priceHistory: [],
-    }
-  }
   return {
     ...selectedProduct,
-    priceStatusPending: false,
-    analysis: hydratedProduct.analysis || null,
-    status: hydratedProduct.status,
-    priceHistory: hydratedProduct.analysis?.priceHistory || hydratedProduct.priceHistory || [],
+    priceStatusPending: Boolean(hydratedProduct.priceStatusPending),
+    analysis: hydratedProduct.analysis || selectedProduct.analysis || null,
+    status: hydratedProduct.status || selectedProduct.status,
+    priceHistory: hydratedProduct.analysis?.priceHistory?.length
+      ? hydratedProduct.analysis.priceHistory
+      : hydratedProduct.priceHistory?.length
+        ? hydratedProduct.priceHistory
+        : selectedProduct.priceHistory || [],
   }
 }

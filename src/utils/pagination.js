@@ -1,6 +1,8 @@
+export const PRODUCTS_PER_PAGE = 20
+
 export function getTotalPages(totalItems, pageSize) {
   const safeTotal = Number.isFinite(totalItems) ? Math.max(0, Number(totalItems)) : 0;
-  const safePageSize = Number.isFinite(pageSize) && Number(pageSize) > 0 ? Number(pageSize) : 20;
+  const safePageSize = Number.isFinite(pageSize) && Number(pageSize) > 0 ? Number(pageSize) : PRODUCTS_PER_PAGE;
 
   if (safeTotal === 0) return 1;
   return Math.ceil(safeTotal / safePageSize);

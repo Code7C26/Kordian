@@ -18,6 +18,18 @@ const paginationMigration = fs.readFileSync(
   path.join(__dirname, 'migrations', '20261108_catalog_page_only.sql'),
   'utf8',
 )
+const catalogPromotionFilterMigration = fs.readFileSync(
+  path.join(__dirname, 'migrations', '20261130_catalog_product_promotion_filter.sql'),
+  'utf8',
+)
+const catalogPageIndexesMigration = fs.readFileSync(
+  path.join(__dirname, 'migrations', '20261201_catalog_page_indexes.sql'),
+  'utf8',
+)
+const catalogPagePerformanceMigration = fs.readFileSync(
+  path.join(__dirname, 'migrations', '20261201_catalog_page_query_performance.sql'),
+  'utf8',
+)
 
 function extractRouteHandler(source, method, routePath) {
   const routeStart = source.indexOf(`app.${method}('${routePath}'`)
@@ -234,6 +246,90 @@ test('public catalog search retries one transient Supabase RPC failure', async (
   assert.equal(response.headers['X-Catalog-Cache'], 'MISS')
 })
 
+test('catalog timeout is returned with an explicit client error code', async () => {
+  const harness = createRouteHarness({
+    rpc: async () => ({
+      data: null,
+      error: { code: '57014', message: 'canceling statement due to statement timeout' },
+      status: 500,
+    }),
+  })
+
+  const response = await harness.request({ category: 'some-category', page: '1', limit: '40' })
+
+  assert.equal(response.statusCode, 504)
+  assert.deepEqual(harness.normalizeJson(response.payload), {
+    error: 'Catalog query exceeded the database statement timeout',
+    code: 'CATALOG_QUERY_TIMEOUT',
+  })
+  assert.equal(harness.rpcCalls.length, 1)
+})
+
+test('product price history returns linked records for every store, including Carrefour and Mami', async () => {
+  const historyRows = [
+    { offer_id: 501, observed_at: '2026-10-01T00:00:00Z', cash_price: 4386.75, source: 'carrefour_sync' },
+    { offer_id: 502, observed_at: '2026-10-02T00:00:00Z', cash_price: 6400, source: 'disco_sync' },
+    { offer_id: 503, observed_at: '2026-10-03T00:00:00Z', cash_price: 4120, source: 'mami_import' },
+  ]
+  const calls = []
+  const query = {
+    select(columns) {
+      assert.equal(columns, 'offer_id, observed_at, cash_price, source')
+      return this
+    },
+    eq(column, value) {
+      calls.push({ column, value })
+      return this
+    },
+    not(column, operator, value) {
+      calls.push({ column, operator, value })
+      return this
+    },
+    order(column, options) {
+      calls.push({ column, options })
+      return this
+    },
+    limit(value) {
+      calls.push({ limit: value })
+      return Promise.resolve({ data: historyRows.slice().reverse(), error: null })
+    },
+  }
+  const handler = extractRouteHandler(serverSource, 'get', '/products/:productId/price-history')
+  const route = vm.runInNewContext(`(${handler.toString()})`, {
+    analysisReader: {
+      from(table) {
+        assert.equal(table, 'price_history')
+        return query
+      },
+    },
+    console,
+  })
+  const response = {
+    statusCode: 200,
+    json(payload) {
+      this.payload = payload
+      return this
+    },
+    status(code) {
+      this.statusCode = code
+      return this
+    },
+  }
+
+  await route({ params: { productId: '42' } }, response)
+
+  assert.equal(response.statusCode, 200)
+  assert.deepEqual(JSON.parse(JSON.stringify(response.payload)), historyRows.map((point) => ({
+    offerId: point.offer_id,
+    date: point.observed_at,
+    avgPrice: point.cash_price,
+    minPrice: point.cash_price,
+    source: point.source,
+  })))
+  assert.equal(calls.find((call) => call.column === 'product_id').value, '42')
+  assert.deepEqual(calls.map((call) => call.limit).filter(Boolean), [500])
+})
+
 test('product classification RPC receives the INTEGER product identifier', async () => {
   const rpcCalls = []
   const handler = extractRouteHandler(serverSource, 'put', '/products/:id/classification')
@@ -377,6 +473,29 @@ test('pagination migration removes the all-results ID CTE and response field', (
   assert.match(paginationMigration, /'''page'', \(SELECT page FROM params\)'/)
   assert.match(paginationMigration, /'''limit'', \(SELECT page_limit FROM params\)'/)
   assert.match(paginationMigration, /IF strpos\(function_definition, 'ordered_ids'\) > 0\s+OR strpos\(function_definition, '''orderedIds'''\) > 0 THEN/)
+})
+
+test('catalog page filter aligns promotional-name exclusions before pagination', () => {
+  assert.match(catalogPromotionFilterMigration, /Function public\.catalog_products_page was not found/)
+  assert.match(catalogPromotionFilterMigration, /oferta\|promo\|promoci\[oó\]n/)
+  assert.match(catalogPromotionFilterMigration, /Expected catalog product-name filter was not found/)
+})
+
+test('catalog page index migration indexes taxonomy and offer lookups', () => {
+  assert.match(catalogPageIndexesMigration, /ON products \(\(category_id::text\)\)/)
+  assert.match(catalogPageIndexesMigration, /ON products \(\(subcategory_id::text\)\)/)
+  assert.match(catalogPageIndexesMigration, /ON products \(\(brand_id::text\)\)/)
+  assert.match(catalogPageIndexesMigration, /ON public\.offers\(product_id\)/)
+  assert.match(catalogPageIndexesMigration, /ON public\.offers\(supermarket, product_id\)/)
+})
+
+test('catalog page migration avoids materializing all offer rows for indexed filters', () => {
+  assert.match(catalogPagePerformanceMigration, /offer_rows AS NOT MATERIALIZED/)
+  assert.match(catalogPagePerformanceMigration, /regexp_replace\(function_definition, old_store_lookup, new_store_lookup, 'i'\)/)
+  assert.match(catalogPagePerformanceMigration, /regexp_replace\(function_definition, old_valid_lookup, new_valid_lookup, 'i'\)/)
+  assert.match(catalogPagePerformanceMigration, /FROM public\.offers matching_offer/)
+  assert.match(catalogPagePerformanceMigration, /JOIN public\.catalog_offer_price_summary matching_summary/)
+  assert.match(catalogPagePerformanceMigration, /FROM public\.offers o[\s\S]*summary\.normalized_price > 0/)
 })
 
 test('Disco preview and selected-product import routes remain admin-protected', () => {

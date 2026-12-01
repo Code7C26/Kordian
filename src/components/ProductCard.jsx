@@ -20,10 +20,9 @@ export function ProductCard({
   const translateProductName = useProductNameTranslator([product.name]);
   const displayName = translateProductName(product.name);
   const [selectedOfferId, setSelectedOfferId] = useState(null);
-  const isPriceStatusPending = Boolean(product.priceStatusPending);
   const sortedStores = getProductOffers(product);
   const isOffer = isProductOnOffer(product, sortedStores);
-  const isInflated = !isOffer && !isPriceStatusPending && (product.status === 'INFLADO' || product.status === 'AUMENTO_ATIPICO');
+  const isInflated = !isOffer && (product.status === 'INFLADO' || product.status === 'AUMENTO_ATIPICO');
   const statusLabel = isOffer
     ? t('En oferta')
     : isInflated

@@ -332,7 +332,7 @@ filtered_products AS (
             AND nullif(btrim(coalesce(o.supermarket, '')), '') IS NOT NULL
         )
         AND nullif(btrim(coalesce(p.name, '')), '') IS NOT NULL
-        AND p.name !~* '\m(env[ií]os?|entrega|delivery|shipping|oferta|promoci[oó]n(es)?)\M'
+        AND p.name !~* '\m(env[ií]os?|entrega|delivery|shipping|oferta|promo|promoci[oó]n(es)?)\M'
         AND (
           (
             nullif(btrim(p.image), '') IS NOT NULL

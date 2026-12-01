@@ -10,11 +10,11 @@ import {
 
 const statusLabels = {
   OFERTA: 'En oferta',
-  PRECIO_NORMAL: 'Precio normal',
+  PRECIO_NORMAL: 'En precio',
   EN_PRECIO: 'En precio',
-  AUMENTO_ATIPICO: 'Aumento atípico',
-  INFLADO: 'Precio potencialmente inflado',
-  INFORMACION_INSUFICIENTE: 'Información insuficiente',
+  AUMENTO_ATIPICO: 'Inflado',
+  INFLADO: 'Inflado',
+  INFORMACION_INSUFICIENTE: 'En precio',
 }
 
 const getRiskLevel = (value, t) => {
@@ -32,20 +32,13 @@ export default function PriceExplanationModal({ product, analysisLoadState = 'id
   if (!product) return null
   const displayName = translateProductName(product.name)
 
-  const isAnalysisUnconfirmed = product.priceStatusPending
-    || ['idle', 'loading', 'stale', 'error'].includes(analysisLoadState)
-    || !product.analysis
-  const analysis = isAnalysisUnconfirmed ? null : product.analysis
+  const analysis = product.analysis || null
   const indicators = analysis?.indicators || {}
   const references = Array.isArray(analysis?.references?.references)
     ? analysis.references.references
     : null
   const dataQuality = analysis?.dataQuality
-  const status = isAnalysisUnconfirmed
-    ? t(product.priceStatusPending || analysisLoadState === 'stale' || analysisLoadState === 'loading'
-      ? 'Analizando...'
-      : 'Estado no disponible')
-    : t(statusLabels[analysis.classification] || 'Estado no disponible')
+  const status = t(statusLabels[analysis?.classification || product.status] || 'En precio')
   const riskLevel = getRiskLevel(analysis?.score, t)
   const confidenceLabel = formatOptionalNumber(analysis?.confidencePercentage) !== 'No disponible'
     ? `${t(analysis.confidence || 'No disponible')} (${formatOptionalPercentage(analysis.confidencePercentage)})`

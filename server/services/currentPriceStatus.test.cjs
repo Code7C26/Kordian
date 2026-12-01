@@ -2,6 +2,7 @@ const assert = require('node:assert/strict')
 const test = require('node:test')
 const {
   PRICE_STATUS_RULES_VERSION,
+  analyzePriceStatusBatchWithOriginOfferIsolation,
   buildCurrentPriceStatusRows,
   buildPriceFingerprint,
   createPriceStatusRefreshQueue,
@@ -29,6 +30,40 @@ function createAnalysis({ price = 100, comparablePrice = 200 } = {}) {
     evolutionAvailable: false,
   }
 }
+
+test('isolates products without source-store offers while retaining analyses for the rest of the batch', async () => {
+  const analyzer = {
+    async analyzeProductIds(productIds) {
+      if (productIds.includes('missing')) {
+        const error = new Error('No visible source-store offer')
+        error.code = 'PRICE_STATUS_ORIGIN_OFFER_MISSING'
+        throw error
+      }
+      return productIds.map((id) => ({ product: { id }, classification: 'PRECIO_NORMAL' }))
+    },
+  }
+
+  const result = await analyzePriceStatusBatchWithOriginOfferIsolation(
+    analyzer,
+    ['first', 'missing', 'last'],
+  )
+
+  assert.deepEqual(result.analyses.map(({ product }) => product.id), ['first', 'last'])
+  assert.deepEqual(result.unavailableProductIds, ['missing'])
+})
+
+test('does not isolate unrelated price-analysis failures', async () => {
+  const analyzer = {
+    async analyzeProductIds() {
+      throw new Error('Database connection failed')
+    },
+  }
+
+  await assert.rejects(
+    analyzePriceStatusBatchWithOriginOfferIsolation(analyzer, ['first', 'last']),
+    /Database connection failed/,
+  )
+})
 
 test('price fingerprint includes the product and comparable prices', () => {
   const original = createAnalysis()

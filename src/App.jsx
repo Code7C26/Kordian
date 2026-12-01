@@ -10,7 +10,7 @@ import ClearableSearchInput from './components/ClearableSearchInput.jsx'
 import { ProductCard } from './components/ProductCard.jsx';
 import StoreFilter from './components/StoreFilter.jsx'
 import { apiUrl } from './config/api.js';
-import { getTotalPages, getVisiblePageNumbers } from './utils/pagination.js';
+import { getTotalPages, getVisiblePageNumbers, PRODUCTS_PER_PAGE } from './utils/pagination.js';
 import { buildProductsQuery } from './utils/catalogQuery.js';
 import { hasActiveCatalogFilters, resetCatalogFilters } from './utils/catalogFilters.js';
 import { isValidCatalogProduct } from './utils/validCatalogProducts.js';
@@ -18,7 +18,7 @@ import { CATALOG_PAGE_GROUP_SIZE, CATALOG_REQUEST_TIMEOUT_MS, fetchCachedCatalog
 import { readStoredCategories, storeCategories } from './services/categoryStorageCache.js'
 import { fetchProductAnalyses, fetchProductAnalysis } from './services/analysisApi.js';
 import { resolveSelectedAnalysisProduct } from './utils/priceExplanationPresentation.js';
-import { filterEnPriceProducts, filterProductOffers, getProductPrice, isDiscountedOffer } from './utils/productOffers.js';
+import { filterProductOffers, getProductPrice, isDiscountedOffer } from './utils/productOffers.js';
 import { applyDiscoPromotionToProduct } from './utils/discoPromotionDisplay.js';
 import { fetchDiscoPromotions } from './services/discoPromotionApi.js';
 import { Heart, Search, SlidersHorizontal, ChevronRight, RotateCcw, ArrowLeft, Tag, ThumbsUp, AlertTriangle, Loader2, ChevronDown, ArrowDownAZ, ArrowDownWideNarrow, ArrowUpWideNarrow, Percent } from 'lucide-react';
@@ -35,11 +35,11 @@ const FavoritesPage = lazy(() => import('./pages/FavoritesPage.jsx'));
 const SEARCH_DEBOUNCE_MS = 180;
 const CATEGORIES_URL = apiUrl('/categories')
 
-function attachProductAnalysis(product, analysis) {
+function attachProductAnalysis(product, analysis, preservePending = false) {
   return {
     ...product,
     analysis,
-    priceStatusPending: false,
+    priceStatusPending: preservePending && product.priceStatusPending,
     status: analysis.classification === 'PRECIO_NORMAL'
       ? 'EN_PRECIO'
       : analysis.classification || product.status,
@@ -171,11 +171,23 @@ export default function App() {
   } = useCustomerAuth();
   const location = useLocation();
   const navigate = useNavigate();
+  const initialSearchParams = new URLSearchParams(location.search)
   const initialViewMode = location.pathname === '/favoritos'
     ? 'favorites'
     : location.pathname === '/buscar'
       ? 'products'
       : 'categories';
+  const initialCategory = location.pathname === '/buscar'
+    ? initialSearchParams.get('category') ?? 'todos'
+    : location.pathname === '/'
+      ? localStorage.getItem('arprice_selected_category') || 'todos'
+      : 'todos'
+  const initialRoutePage = Number(initialSearchParams.get('page'))
+  const initialProductsPage = location.pathname === '/buscar'
+    && Number.isSafeInteger(initialRoutePage)
+    && initialRoutePage > 0
+    ? initialRoutePage
+    : 1
   const [viewMode, setViewMode] = useState(initialViewMode);
   const [darkMode, setDarkMode] = useState(() => {
     return (
@@ -203,11 +215,9 @@ export default function App() {
   const analysisCache = useRef(new Map())
   const analysisRequests = useRef(new Map())
   const pendingStatusRefreshAttempts = useRef(0)
-  const [productsPage, setProductsPage] = useState(1)
+  const [productsPage, setProductsPage] = useState(initialProductsPage)
   const lastCatalogPage = useRef(null)
   const hasLoadedCatalogProducts = useRef(false)
-  const productsPageSize = 20
-  const initialSearchParams = new URLSearchParams(location.search)
   const [searchHistory, setSearchHistory] = useState(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('arprice_search_history') || '[]')
@@ -217,12 +227,15 @@ export default function App() {
     }
   })
   const [storesList, setStoresList] = useState([])
+  const [isLoadingStores, setIsLoadingStores] = useState(false)
   const [filters, setFilters] = useState({
-    category: 'todos',
-    searchQuery: initialSearchParams.get('q') || '',
+    category: initialCategory,
+    searchQuery: location.pathname === '/buscar' ? initialSearchParams.get('q') || '' : '',
     store: 'todos',
     subcategory: 'todos',
-    priceStatus: 'todos',
+    priceStatus: location.pathname === '/buscar' && initialSearchParams.get('deals') === '1'
+      ? 'OFERTA'
+      : 'todos',
     sortBy: 'discount-desc',
     maxPrice: 1000000,
   });
@@ -236,7 +249,7 @@ export default function App() {
   const [selectedProductForExplanation, setSelectedProductForExplanation] = useState(null);
   const [basketOpen, setBasketOpen] = useState(false);
   const [loginNotice, setLoginNotice] = useState(null);
-  const [favoritesOnlyView, setFavoritesOnlyView] = useState(false);
+  const [favoritesOnlyView, setFavoritesOnlyView] = useState(location.pathname === '/favoritos');
   const updateFilters = (updater) => {
     setIsNavigatingProductPages(false)
     setProductsPage(1)
@@ -246,6 +259,34 @@ export default function App() {
     setReportProduct(product)
     setReportModalOpen(true)
   }
+
+  useEffect(() => {
+    if (!reportModalOpen || storesList.length) return
+    let active = true
+    setIsLoadingStores(true)
+    fetchCachedCatalogResponse(apiUrl('/supermarkets'), { ttlMs: 300_000 })
+      .then((data) => {
+        if (!active) return
+        setStoresList((Array.isArray(data) ? data : [])
+          .filter((supermarket) => supermarket?.name?.trim())
+          .map((supermarket) => ({
+            id: supermarket.id || supermarket.name,
+            name: supermarket.name.trim(),
+            image: supermarket.image || '',
+          })))
+      })
+      .catch((error) => {
+        if (active && error.name !== 'AbortError') {
+          console.error('Error loading supermarkets for price reports', error)
+        }
+      })
+      .finally(() => {
+        if (active) setIsLoadingStores(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [reportModalOpen, storesList.length])
 
   const loadCatalogTotal = () => {
     if (!catalogTotalRequest.current) {
@@ -375,7 +416,7 @@ export default function App() {
       }
     }
     const discoveryPage = isAllProducts
-      ? getDiscoveryPage(total, productsPageSize)
+      ? getDiscoveryPage(total, PRODUCTS_PER_PAGE)
       : 1
     localStorage.setItem('arprice_selected_category', selectedCategoryId)
     updateFilters((previous) => ({
@@ -405,7 +446,7 @@ export default function App() {
     setIsNavigatingProductPages(hasLoadedCatalogProducts.current)
     const discoveryPage = query
       ? 1
-      : lastCatalogPage.current || getDiscoveryPage(catalogTotal, productsPageSize)
+      : lastCatalogPage.current || getDiscoveryPage(catalogTotal, PRODUCTS_PER_PAGE)
     setProductsPage(discoveryPage)
     navigate(query
       ? `/buscar?q=${encodeURIComponent(query)}`
@@ -474,41 +515,17 @@ export default function App() {
                 signal: controller.signal,
                 ttlMs: 300_000,
               })
-          const supermarketsPromise = catalogReferenceCache.current
-            ? Promise.resolve(catalogReferenceCache.current.supermarkets)
-            : fetchCachedCatalogResponse(apiUrl('/supermarkets'), {
-                signal: controller.signal,
-                ttlMs: 300_000,
-              }).catch((error) => {
-                if (error.name !== 'AbortError') {
-                  console.error('Error loading supermarkets for price reports', error)
-                }
-                return null
-              })
-
-          const [categoriesData, supermarketsData] = await Promise.all([
-            categoriesPromise,
-            supermarketsPromise,
-          ])
+          const categoriesData = await categoriesPromise
           if (!mounted) return
           const nextCategories = Array.isArray(categoriesData) ? categoriesData : []
           storeCategories(CATEGORIES_URL, nextCategories)
           setCategories(nextCategories)
-          if (Array.isArray(supermarketsData)) {
-            setStoresList(supermarketsData
-              .filter((supermarket) => supermarket?.name?.trim())
-              .map((supermarket) => ({
-                id: supermarket.id || supermarket.name,
-                name: supermarket.name.trim(),
-                image: supermarket.image || '',
-              })))
-          }
           return
         }
 
         const query = buildProductsQuery({
           page: productsPage,
-          limit: productsPageSize,
+          limit: PRODUCTS_PER_PAGE,
           searchQuery: filters.searchQuery,
           category: filters.category,
           subcategory: filters.subcategory,
@@ -526,12 +543,11 @@ export default function App() {
         const referencesPromise = catalogReferenceCache.current
           ? Promise.resolve(catalogReferenceCache.current)
           : Promise.all([
-            fetchCachedCatalogResponse(CATEGORIES_URL, { signal: controller.signal, ttlMs: 300_000 }),
             fetchCachedCatalogResponse(apiUrl('/taxonomy'), { signal: controller.signal, ttlMs: 300_000 }),
             fetchCachedCatalogResponse(apiUrl('/supermarkets'), { signal: controller.signal, ttlMs: 300_000 }),
-          ]).then(([categoriesData, taxonomyData, supermarketsData]) => {
+          ]).then(([taxonomyData, supermarketsData]) => {
             const references = {
-              categories: Array.isArray(categoriesData) ? categoriesData : [],
+              categories: Array.isArray(taxonomyData) ? taxonomyData : [],
               taxonomy: Array.isArray(taxonomyData) ? taxonomyData : [],
               supermarkets: Array.isArray(supermarketsData) ? supermarketsData : [],
             }
@@ -565,7 +581,7 @@ export default function App() {
           .then((payload) => {
             const pageData = Array.isArray(payload) ? payload : payload?.data || []
             const productIds = [...new Set(pageData
-              .filter((product) => isValidCatalogProduct(product) && !product.priceStatusPending)
+              .filter((product) => isValidCatalogProduct(product))
               .map((product) => String(product.id))
               .filter((id) => /^[1-9]\d{0,18}$/.test(id)))]
             if (!productIds.length) return null
@@ -664,7 +680,7 @@ export default function App() {
             percentageDiff: avgMarketPrice
               ? ((avgMarketPrice - currentPrice) / avgMarketPrice) * 100
               : Number(product.percentageDiff || 0),
-            status: product.status || 'INFORMACION_INSUFICIENTE',
+            status: product.status || 'PRECIO_NORMAL',
             analysis: product.analysis || null,
             priceHistory: product.priceHistory || [],
             otherStores: offers.filter((offer) => offer !== primary),
@@ -695,8 +711,8 @@ export default function App() {
                 .map((analysis) => [String(analysis.product.id), analysis]))
               setProducts((current) => current.map((product) => {
                 const analysis = analysesById.get(String(product.id))
-                return analysis && !product.priceStatusPending
-                  ? attachProductAnalysis(product, analysis)
+                return analysis
+                  ? attachProductAnalysis(product, analysis, true)
                   : product
               }))
             })
@@ -761,6 +777,7 @@ export default function App() {
         if (!mounted) return
         const timedOut = error.name === 'TimeoutError'
           || controller.signal.reason?.name === 'TimeoutError'
+          || error.code === 'CATALOG_QUERY_TIMEOUT'
         if (error.name === 'AbortError' && !timedOut) return
         controller.abort()
         console.error('Error loading data', error)
@@ -783,7 +800,7 @@ export default function App() {
       controller.abort()
       clearTimeout(searchTimer)
     }
-  }, [filters, productsPage, productsPageSize, sortBy, catalogRefreshKey, favoriteIdsKey, favoritesOnlyView, viewMode])
+  },   [filters, productsPage, sortBy, catalogRefreshKey, favoriteIdsKey, favoritesOnlyView, viewMode])
 
   useEffect(() => {
     analysisCache.current.clear()
@@ -807,6 +824,7 @@ export default function App() {
   const activeAnalysisProduct = products.find(
     (product) => String(product.id) === String(activeAnalysisProductId),
   )
+  const activeAnalysisHasSavedAnalysis = Boolean(activeAnalysisProduct?.analysis)
   const activeAnalysisPending = activeAnalysisProduct
     ? Boolean(activeAnalysisProduct.priceStatusPending)
     : Boolean(selectedProductForExplanation?.priceStatusPending || selectedProductForComparison?.priceStatusPending)
@@ -818,13 +836,13 @@ export default function App() {
       return
     }
 
-    if (activeAnalysisPending) {
-      setAnalysisLoadState('stale')
+    const productId = String(activeAnalysisProductId)
+    if (activeAnalysisPending
+      && (activeAnalysisHasSavedAnalysis || analysisCache.current.has(productId))) {
+      if (isPriceAnalysisActive) setAnalysisLoadState('loaded')
       return
     }
-
-    const productId = String(activeAnalysisProductId)
-    if (analysisCache.current.has(productId)) {
+    if (!activeAnalysisPending && analysisCache.current.has(productId)) {
       if (isPriceAnalysisActive) setAnalysisLoadState('loaded')
       return
     }
@@ -833,10 +851,10 @@ export default function App() {
     let active = true
     if (isPriceAnalysisActive) setAnalysisLoadState('loading')
 
-    const sharedRequest = analysisRequests.current.get(productId)
+    const sharedRequest = activeAnalysisPending ? null : analysisRequests.current.get(productId)
     const request = sharedRequest || fetchProductAnalysis(
       apiUrl(`/analysis/products/${encodeURIComponent(productId)}`),
-      { signal: controller.signal },
+      { signal: controller.signal, refresh: activeAnalysisPending },
     )
     if (!sharedRequest) {
       analysisRequests.current.set(productId, request)
@@ -878,7 +896,7 @@ export default function App() {
       active = false
       if (!sharedRequest) controller.abort()
     }
-  }, [activeAnalysisProductId, activeAnalysisPending, isPriceAnalysisActive, catalogRefreshKey])
+  }, [activeAnalysisProductId, activeAnalysisHasSavedAnalysis, activeAnalysisPending, isPriceAnalysisActive, catalogRefreshKey])
 
   const toggleFavorite = (product) => {
     if (!customerUser) {
@@ -955,9 +973,7 @@ export default function App() {
     setBasket([]);
   };
 
-  const filteredProducts = filters.priceStatus === 'EN_PRECIO'
-    ? filterEnPriceProducts(products)
-    : products
+  const filteredProducts = products
   const favoriteIds = useMemo(() => new Set(favorites.map(String)), [favorites])
   const favoriteProducts = useMemo(
     () => filteredProducts.filter((product) => favoriteIds.has(String(product.id))),
@@ -969,8 +985,8 @@ export default function App() {
   }, [searchHistory])
 
   const totalPages = useMemo(
-    () => getTotalPages(catalogTotal, productsPageSize),
-    [catalogTotal, productsPageSize],
+    () => getTotalPages(catalogTotal, PRODUCTS_PER_PAGE),
+    [catalogTotal],
   );
   const visiblePages = useMemo(() => getVisiblePageNumbers(productsPage, totalPages, 1), [productsPage, totalPages]);
   const paginatedProducts = useMemo(
@@ -981,7 +997,7 @@ export default function App() {
     if (page < 1 || page > totalPages || page === productsPage) return
     const query = buildProductsQuery({
       page,
-      limit: productsPageSize,
+      limit: PRODUCTS_PER_PAGE,
       searchQuery: filters.searchQuery,
       category: filters.category,
       subcategory: filters.subcategory,
@@ -1008,7 +1024,6 @@ export default function App() {
     filters.store,
     filters.subcategory,
     productsPage,
-    productsPageSize,
     sortBy,
     totalPages,
   ])
@@ -1024,7 +1039,7 @@ export default function App() {
     if (viewMode !== 'products' || isLoadingProducts || catalogLoadError || !products.length) return
     prefetchProductPage(productsPage - 1)
     prefetchProductPage(productsPage + 1)
-    const pagesPerGroup = Math.floor(CATALOG_PAGE_GROUP_SIZE / productsPageSize)
+    const pagesPerGroup = Math.floor(CATALOG_PAGE_GROUP_SIZE / PRODUCTS_PER_PAGE)
     const nextGroupPage = Math.ceil(productsPage / pagesPerGroup) * pagesPerGroup + 1
     if (productsPage >= nextGroupPage - 1 && nextGroupPage !== productsPage + 1) {
       prefetchProductPage(nextGroupPage)
@@ -1057,7 +1072,6 @@ export default function App() {
       <ComparisonModal
         product={comparisonProduct}
         stores={storesList}
-        analysisLoadState={analysisLoadState}
         onClose={closeComparison}
         onAddToBasket={addToBasket}
         onRemoveFromBasket={removeBasketUnit}
@@ -1420,7 +1434,7 @@ export default function App() {
                 <h3 className="text-xl font-bold">{t('No se pudieron cargar los productos actuales.')}</h3>
                 <p className="mt-2 text-sm">
                   {catalogLoadError === 'timeout'
-                    ? t('La consulta está tardando más de lo esperado. Puede ser una demora temporal del servicio; intenta nuevamente.')
+                    ? t('La consulta superó el tiempo de espera del catálogo. Puede ser una demora temporal del servicio; intenta nuevamente.')
                     : t('No fue posible completar la consulta del catálogo. Intenta nuevamente.')}
                 </p>
               </div>
@@ -1579,7 +1593,7 @@ export default function App() {
             onClose={() => setReportModalOpen(false)}
             selectedCity={selectedCity}
             stores={storesList}
-            storesLoading={isLoadingProducts}
+            storesLoading={isLoadingProducts || isLoadingStores}
             product={reportProduct}
           />
         </Suspense>

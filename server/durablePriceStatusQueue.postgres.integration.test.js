@@ -38,7 +38,7 @@ function statusPayload(productId) {
   const timestamp = new Date().toISOString()
   return JSON.stringify({
     product_id: String(productId),
-    classification: 'INFORMACION_INSUFICIENTE',
+    classification: 'PRECIO_NORMAL',
     anomaly_score: 0,
     offer_score: 0,
     confidence: 'baja',
@@ -226,7 +226,7 @@ test(
         CREATE TABLE public.product_price_status (
           product_id bigint PRIMARY KEY REFERENCES public.products(id) ON DELETE CASCADE,
           classification text NOT NULL
-            CHECK (classification IN ('INFORMACION_INSUFICIENTE', 'OFERTA')),
+            CHECK (classification IN ('PRECIO_NORMAL', 'OFERTA')),
           anomaly_score numeric NOT NULL,
           offer_score numeric NOT NULL,
           confidence text NOT NULL,
@@ -406,7 +406,7 @@ test(
       const { rows: savedLatestStatus } = await admin.query(
         'SELECT classification FROM public.product_price_status WHERE product_id = 10',
       )
-      assert.deepEqual(savedLatestStatus, [{ classification: 'INFORMACION_INSUFICIENTE' }])
+      assert.deepEqual(savedLatestStatus, [{ classification: 'PRECIO_NORMAL' }])
 
       for (const claim of unlockedClaims) {
         assert.equal(await saveAndComplete(admin, claim), 'completed')
