@@ -10,14 +10,17 @@ export const PRICE_CLASSIFICATION_CONFIG = {
     supermarketsForMarket: 2,
     historyPointsForTrend: 2,
     historyDaysForTrend: 14,
+    historyPointsForStrongTrend: 3,
+    historyDaysForStrongTrend: 30,
     comparablesForStrongReference: 3,
   },
-  offerThreshold: -10,
+  offerThreshold: -5,
   normalMarketUpper: 5,
-  atypicalMarketUpper: 10,
-  abruptIncrease: 15,
-  inflationDeviation: 10,
-  comparableDeviation: 10,
+  atypicalMarketUpper: 5,
+  abruptIncrease: 10,
+  inflationDeviation: 5,
+  strongInflationDeviation: 10,
+  comparableDeviation: 5,
   isolatedIncrease: 1,
   anomalyScoreThreshold: 60,
   atypicalScoreThreshold: 15,
@@ -31,8 +34,14 @@ export const PRICE_CLASSIFICATION_CONFIG = {
     isolatedIncrease: 2,
     marketLow: 2,
     historyLow: 2,
+    verifiedPromotion: 4,
     generalizedIncreasePenalty: 2,
   },
+}
+
+export function calculateInflationForDays(annualizedThreeMonthRate, days) {
+  if (!annualizedThreeMonthRate || !days || days <= 0) return 0
+  return (Math.pow(1 + annualizedThreeMonthRate / 100, days / 90) - 1) * 100
 }
 
 export function getCategoryInflationRate(categoryName = '') {
@@ -60,10 +69,11 @@ export function calculatePriceStatus({
   analysis = null,
   supermarketCount = 0,
   comparableCount = 0,
+  verifiedOffer = false,
 }) {
   if (!currentPrice || !marketAverage) {
     return {
-      status: 'INFORMACION_INSUFICIENTE',
+      status: 'PRECIO_NORMAL',
       marketDifference: 0,
       historicalDifference: null,
       historicalReference: 0,
@@ -85,16 +95,29 @@ export function calculatePriceStatus({
   }
 
   const marketDifference = ((currentPrice - marketAverage) / marketAverage) * 100;
-  const historicalReference = historicalAverage ? historicalAverage * (1 + inflationRate / 100) : 0;
+  const analysisPeriodDays = Number(analysis?.periodDays) || 0
+  const reportedInflationVariation = analysis?.inflationVariation
+  const historicalInflationVariation = reportedInflationVariation !== null
+    && reportedInflationVariation !== undefined
+    && Number.isFinite(Number(reportedInflationVariation))
+    ? Number(reportedInflationVariation)
+    : calculateInflationForDays(inflationRate, analysisPeriodDays)
+  const historicalReference = historicalAverage
+    ? historicalAverage * (1 + historicalInflationVariation / 100)
+    : 0;
   const historicalDifference = historicalReference
     ? ((currentPrice - historicalReference) / historicalReference) * 100
     : null;
   const historyPoints = Number(analysis?.dataQuality?.historyPoints ?? dataPoints) || 0;
   const historyDays = Number(analysis?.periodDays) || 0;
+  const hasHistoryReference = historyPoints >= 1;
   const hasMarketSample = Number(supermarketCount) >= PRICE_CLASSIFICATION_CONFIG.minimumData.supermarketsForMarket;
   const hasHistorySample = historyPoints >= PRICE_CLASSIFICATION_CONFIG.minimumData.historyPointsForTrend
     && historyDays >= PRICE_CLASSIFICATION_CONFIG.minimumData.historyDaysForTrend;
+  const hasStrongHistorySample = historyPoints >= PRICE_CLASSIFICATION_CONFIG.minimumData.historyPointsForStrongTrend
+    && historyDays >= PRICE_CLASSIFICATION_CONFIG.minimumData.historyDaysForStrongTrend;
   const hasComparableSample = Number(comparableCount) >= PRICE_CLASSIFICATION_CONFIG.minimumData.comparablesForStrongReference;
+  const hasVerifiedOffer = Boolean(verifiedOffer && hasHistoryReference);
   const comparableDifference = peerDifference ?? analysis?.comparableDeviation ?? null;
   const signals = []
   const riskSignalSources = new Set()
@@ -110,7 +133,7 @@ export function calculatePriceStatus({
   }
 
   if (hasMarketSample && marketDifference <= PRICE_CLASSIFICATION_CONFIG.offerThreshold) addSignal('market_low', 'por debajo del mercado', PRICE_CLASSIFICATION_CONFIG.weights.marketLow, 'offer', 'market')
-  if (hasHistorySample && historicalDifference != null && historicalDifference <= PRICE_CLASSIFICATION_CONFIG.offerThreshold) addSignal('history_low', 'por debajo del historial ajustado', PRICE_CLASSIFICATION_CONFIG.weights.historyLow, 'offer', 'history')
+  if (hasHistoryReference && historicalDifference != null && historicalDifference <= PRICE_CLASSIFICATION_CONFIG.offerThreshold) addSignal('history_low', 'por debajo del historial ajustado', PRICE_CLASSIFICATION_CONFIG.weights.historyLow, 'offer', 'history')
   if (hasMarketSample && marketDifference > PRICE_CLASSIFICATION_CONFIG.atypicalMarketUpper) addSignal('market_high', 'por encima del mercado', PRICE_CLASSIFICATION_CONFIG.weights.marketHigh, 'risk', 'market')
   if (hasHistorySample && historicalDifference != null && historicalDifference > PRICE_CLASSIFICATION_CONFIG.inflationDeviation) addSignal('history_high', 'por encima del historial ajustado', PRICE_CLASSIFICATION_CONFIG.weights.historyHigh, 'risk', 'history')
   if (hasHistorySample && analysis?.inflationDeviation > PRICE_CLASSIFICATION_CONFIG.inflationDeviation) addSignal('inflation_deviation', 'supera la inflación esperada', PRICE_CLASSIFICATION_CONFIG.weights.inflationDeviation, 'risk', 'history')
@@ -119,29 +142,50 @@ export function calculatePriceStatus({
   if ((recentDifference ?? analysis?.recentVariation ?? 0) > PRICE_CLASSIFICATION_CONFIG.abruptIncrease && (analysis?.recentPeriodDays || 999) <= 30) addSignal('abrupt_increase', 'aumento abrupto reciente', PRICE_CLASSIFICATION_CONFIG.weights.abruptIncrease, 'risk', 'recent')
   if (analysis?.supermarkets?.isolated) addSignal('isolated_increase', 'aumento aislado de un supermercado', PRICE_CLASSIFICATION_CONFIG.weights.isolatedIncrease, 'risk', 'recent')
   if (analysis?.supermarkets?.generalized) addSignal('generalized_increase', 'aumento compartido por varios supermercados', -PRICE_CLASSIFICATION_CONFIG.weights.generalizedIncreasePenalty, 'mitigating')
+  if (hasVerifiedOffer) addSignal('verified_promotion', 'descuento vigente en la tienda de origen', PRICE_CLASSIFICATION_CONFIG.weights.verifiedPromotion, 'offer', 'promotion')
 
   const maximumRiskScore = Object.entries(PRICE_CLASSIFICATION_CONFIG.weights)
-    .filter(([key]) => key !== 'marketLow' && key !== 'historyLow' && key !== 'generalizedIncreasePenalty')
+    .filter(([key]) => !['marketLow', 'historyLow', 'verifiedPromotion', 'generalizedIncreasePenalty'].includes(key))
     .reduce((total, [, weight]) => total + weight, 0)
-  const maximumOfferScore = PRICE_CLASSIFICATION_CONFIG.weights.marketLow + PRICE_CLASSIFICATION_CONFIG.weights.historyLow
+  const maximumOfferScore = PRICE_CLASSIFICATION_CONFIG.weights.marketLow
+    + PRICE_CLASSIFICATION_CONFIG.weights.historyLow
+    + PRICE_CLASSIFICATION_CONFIG.weights.verifiedPromotion
   const riskScore = Math.max(0, anomalyRawScore - signals.filter((signal) => signal.direction === 'mitigating').reduce((total, signal) => total + Math.abs(signal.score), 0))
   const anomalyScore = Math.min(100, Math.round((riskScore / maximumRiskScore) * 100))
   const offerScore = Math.min(100, Math.round((offerRawScore / maximumOfferScore) * 100))
   const evidenceCount = Number(hasMarketSample)
     + Number(hasHistorySample)
     + Number(hasComparableSample && comparableDifference !== null)
+    + Number(hasVerifiedOffer)
+  const offerEvidenceCount = Number(hasMarketSample)
+    + Number(hasHistoryReference)
+    + Number(hasComparableSample && comparableDifference !== null)
+    + Number(hasVerifiedOffer)
   const sourceCount = Math.min(4, evidenceCount)
-  const qualityFactors = [hasMarketSample, hasHistorySample, hasComparableSample, evidenceCount >= 2]
+  const qualityFactors = [
+    hasMarketSample,
+    hasHistorySample,
+    hasComparableSample,
+    evidenceCount >= 2,
+    hasStrongHistorySample,
+    hasVerifiedOffer,
+  ]
   const qualityScore = qualityFactors.filter(Boolean).length
-  const rawConfidencePercentage = Math.round(20 + (sourceCount * 12) + (Math.min(evidenceCount, 6) * 6) + (qualityScore * 8))
-  const confidenceCeiling = hasMarketSample && hasHistorySample
+  const rawConfidencePercentage = hasVerifiedOffer
+    ? 90
+    : Math.round(20 + (sourceCount * 12) + (Math.min(evidenceCount, 6) * 6) + (qualityScore * 8))
+  const confidenceCeiling = hasVerifiedOffer
     ? 98
-    : hasComparableSample || hasMarketSample || hasHistorySample
-      ? 74
-      : 38
+    : hasMarketSample && hasHistorySample
+      ? 98
+      : hasComparableSample || hasMarketSample || hasHistorySample
+        ? 74
+        : 38
   const confidencePercentage = Math.min(confidenceCeiling, rawConfidencePercentage)
-  const confidence = !hasMarketSample && !hasHistorySample && !hasComparableSample
-    ? 'baja'
+  const confidence = hasVerifiedOffer
+    ? 'alta'
+    : !hasMarketSample && !hasHistorySample && !hasComparableSample
+      ? 'baja'
     : confidencePercentage >= 75
       ? 'alta'
       : confidencePercentage >= 50
@@ -165,22 +209,30 @@ export function calculatePriceStatus({
       historyPoints: analysis?.dataQuality?.historyPoints ?? dataPoints,
       historyDays: analysis?.periodDays || 0,
       comparables: comparableCount,
-      quality: qualityScore >= 3 ? 'alta' : qualityScore >= 2 ? 'media' : 'baja',
+      quality: hasVerifiedOffer || qualityScore >= 3
+        ? 'alta'
+        : qualityScore >= 2
+          ? 'media'
+          : 'baja',
       requirements: PRICE_CLASSIFICATION_CONFIG.minimumData,
     },
     confidence,
     reasons: signals.map((signal) => signal.label),
   });
 
-  if (offerScore >= PRICE_CLASSIFICATION_CONFIG.offerScoreThreshold
+  const strongHistoricalDiscount = hasHistoryReference
+    && historicalDifference !== null
+    && historicalDifference <= PRICE_CLASSIFICATION_CONFIG.offerThreshold
     && offerScore > anomalyScore
-    && evidenceCount >= 2) {
+    && confidencePercentage >= 50
+
+  if (hasHistoryReference && (hasVerifiedOffer || strongHistoricalDiscount || (offerScore >= PRICE_CLASSIFICATION_CONFIG.offerScoreThreshold
+    && offerScore > anomalyScore
+    && offerEvidenceCount >= 2))) {
     return result('OFERTA');
   }
 
   const riskSignalCount = signals.filter((signal) => signal.direction === 'risk').length
-  const hasPriceEvidence = hasMarketSample || hasHistorySample
-    || (hasComparableSample && comparableDifference !== null)
   if (anomalyScore >= PRICE_CLASSIFICATION_CONFIG.anomalyScoreThreshold
     && riskSignalCount >= 2
     && riskSignalSources.size >= 2
@@ -194,14 +246,13 @@ export function calculatePriceStatus({
     && riskSignalSources.size >= 2
     && evidenceCount >= 2
     && confidencePercentage >= 50) {
-    return result('AUMENTO_ATIPICO');
+    return result('INFLADO');
   }
 
-  if (!hasPriceEvidence
-    || evidenceCount < 2
-    || riskSignalCount > 0
-    || offerScore >= PRICE_CLASSIFICATION_CONFIG.offerScoreThreshold) {
-    return result('INFORMACION_INSUFICIENTE');
+  if (hasStrongHistorySample
+    && analysis?.inflationDeviation > PRICE_CLASSIFICATION_CONFIG.strongInflationDeviation
+    && anomalyScore >= PRICE_CLASSIFICATION_CONFIG.atypicalScoreThreshold) {
+    return result('INFLADO');
   }
 
   return result('PRECIO_NORMAL');

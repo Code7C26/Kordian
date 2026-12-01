@@ -1,6 +1,73 @@
 import { calculateMedian } from './priceStatus.js'
 
 const normalize = (value) => String(value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+const BROAD_COMPARABLE_TYPES = new Set([
+  'bebida',
+  'cuidado capilar',
+  'desinfeccion',
+  'electrodomestico',
+  'higiene bucal',
+  'lavado de ropa',
+  'medicamento',
+])
+const PRODUCT_NAME_STOP_WORDS = new Set([
+  'a', 'al', 'con', 'de', 'del', 'el', 'en', 'la', 'las', 'lo', 'los', 'para', 'por', 'sin', 'un', 'una', 'unos', 'unas', 'y',
+  'producto', 'pack', 'promo', 'promocion', 'oferta', 'contenido', 'neto', 'peso', 'sabor', 'sabores', 'tipo',
+  'bebida', 'lavado', 'limpieza', 'ropa', 'hogar', 'personal', 'electrodomestico',
+  'kg', 'kgs', 'kilo', 'kilos', 'g', 'gr', 'grs', 'gramo', 'gramos', 'mg', 'l', 'lt', 'lts', 'litro', 'litros', 'ml', 'cc', 'cl',
+  'un', 'unidad', 'unidades', 'ud', 'uds', 'clasico', 'clasica',
+])
+
+function getProductFamilyTokens(product) {
+  const brand = product.brand || product.brand_name || product.brands?.name || ''
+  const brandTokens = new Set(normalize(brand).split(/[^a-z0-9]+/).filter(Boolean))
+  return normalize(product.name)
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length > 2
+      && !/^\d+(?:kg|kgs|kilo|kilos|g|gr|grs|gramo|gramos|mg|l|lt|lts|litro|litros|ml|cc|cl|un|unidad|unidades|ud|uds)?$/.test(token)
+      && !PRODUCT_NAME_STOP_WORDS.has(token)
+      && !brandTokens.has(token))
+}
+
+function hasSharedProductFamily(product, candidate) {
+  const familyToken = getProductFamilyTokens(product)[0]
+  return Boolean(familyToken && familyToken === getProductFamilyTokens(candidate)[0])
+}
+
+function getProductUse(product) {
+  const name = normalize(product.name)
+  if (/\b(lavavajillas?|vajilla|lavaplatos|platos)\b/.test(name)) return 'dish'
+  if (/\b(ropa|lavarropas?)\b/.test(name)) return 'laundry'
+  return null
+}
+
+function getSubcategoryUse(product) {
+  const subcategory = normalize(getCatalogValue(product, 'subcategory'))
+  if (/\b(cocina|vajilla|platos)\b/.test(subcategory)) return 'dish'
+  if (/\b(ropa|lavado)\b/.test(subcategory)) return 'laundry'
+  return null
+}
+
+function hasCompatibleProductUse(product, candidate) {
+  const productUse = getProductUse(product)
+  const candidateUse = getProductUse(candidate)
+  if (productUse && candidateUse) return productUse === candidateUse
+  if (productUse) return getSubcategoryUse(candidate) === productUse
+  if (candidateUse) return getSubcategoryUse(product) === candidateUse
+  return true
+}
+
+function hasCompatibleComparableType(product, candidate, classification, candidateClassification) {
+  const type = normalize(classification?.type)
+  const candidateType = normalize(candidateClassification?.type)
+  if (type && candidateType && type !== candidateType) return false
+  if (!hasCompatibleProductUse(product, candidate)) return false
+
+  const requiresFamilyEvidence = !type || !candidateType
+    || BROAD_COMPARABLE_TYPES.has(type)
+    || BROAD_COMPARABLE_TYPES.has(candidateType)
+  return !requiresFamilyEvidence || hasSharedProductFamily(product, candidate)
+}
 
 const getCatalogValue = (product, field) => product[field]
   || product[`${field}_name`]
@@ -108,12 +175,13 @@ export function findComparableReferences(product, products = [], classificationB
       } else if (catalogGroupKey(candidate, candidateClassification) !== groupKey) {
         return null
       }
-      const sameType = candidateClassification?.type && candidateClassification.type === classification?.type
+      const sameType = normalize(candidateClassification?.type) === normalize(classification?.type)
+        && Boolean(candidateClassification?.type)
       const sameVariant = classification?.variant && candidateClassification?.variant && normalize(classification.variant) === normalize(candidateClassification.variant)
       const candidateMeasure = extractMeasure(candidate)
       const sameBaseUnit = (productMeasure?.baseUnit || null) === (candidateMeasure?.baseUnit || null)
-      if (!sameBaseUnit || (!identityOnly && classification?.type
-        && candidateClassification?.type !== classification.type)) return null
+      if (!sameBaseUnit || (!identityOnly
+        && !hasCompatibleComparableType(product, candidate, classification, candidateClassification))) return null
       const offerPrices = (candidate.offers || [])
         .filter((offer) => offer.is_catalog_visible !== false)
         .map((offer) => Number(offer.cash_price ?? offer.cashPrice))

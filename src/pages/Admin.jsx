@@ -29,7 +29,7 @@ import {
 } from 'lucide-react'
 import { adminFetch, apiFetch, readApiResponse } from '../config/api.js'
 import { formatCurrency } from '../utils/formatters.js'
-import { getVisiblePageNumbers } from '../utils/pagination.js'
+import { getVisiblePageNumbers, PRODUCTS_PER_PAGE } from '../utils/pagination.js'
 import { ProductImage } from '../components/ProductImage.jsx'
 import { useLanguage } from '../contexts/LanguageContext.jsx'
 import { invalidateCatalogProductResponses } from '../services/catalogResponseCache.js'
@@ -194,7 +194,6 @@ export default function Admin() {
   const [productBrandFilter, setProductBrandFilter] = useState('')
 
   const [productPage, setProductPage] = useState(1)
-  const [productPageSize, setProductPageSize] = useState(20)
   const [totalProductCount, setTotalProductCount] = useState(0)
   const [productLoadError, setProductLoadError] = useState('')
   const productRequestId = useRef(0)
@@ -283,7 +282,7 @@ export default function Admin() {
     try {
       const params = new URLSearchParams({
         page: String(page),
-        limit: String(productPageSize),
+        limit: String(PRODUCTS_PER_PAGE),
       })
 
       if (productSearch.trim()) {
@@ -336,7 +335,6 @@ export default function Admin() {
     }
   }, [
     productPage,
-    productPageSize,
     productSearch,
     productCategoryFilter,
     productSubcategoryFilter,
@@ -2557,7 +2555,7 @@ export default function Admin() {
     1,
     Math.ceil(
       totalProductCount /
-        productPageSize,
+      PRODUCTS_PER_PAGE,
     ),
   )
 
@@ -3150,35 +3148,6 @@ export default function Admin() {
                       {t('de')} {totalPages}
                     </span>
 
-                    <select
-                      value={
-                        productPageSize
-                      }
-                      onChange={(
-                        event,
-                      ) => {
-                        setProductPageSize(
-                          Number(
-                            event.target
-                              .value,
-                          ),
-                        )
-                        setProductPage(
-                          1,
-                        )
-                      }}
-                      className="rounded-lg border border-stone-300 bg-white px-2 py-1 text-sm text-stone-900 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-100"
-                    >
-                      <option value={10}>
-                        10
-                      </option>
-                      <option value={20}>
-                        20
-                      </option>
-                      <option value={50}>
-                        50
-                      </option>
-                    </select>
                   </div>
                 </div>
 

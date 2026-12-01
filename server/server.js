@@ -145,6 +145,7 @@ const {
 const { createProductTranslationService } = require('./services/productTranslation')
 const {
   PRICE_STATUS_RULES_VERSION,
+  analyzePriceStatusBatchWithOriginOfferIsolation,
   createPriceStatusRefreshQueue,
   buildCurrentPriceStatusRows,
   enqueueIncompletePriceStatuses,
@@ -2585,6 +2586,35 @@ app.post('/products/disco-promotions-preview', discoPromotionIpRateLimit, async 
   }
 })
 
+app.get('/products/:productId/price-history', async (req, res) => {
+  const productId = String(req.params.productId)
+  if (!/^[1-9]\d*$/.test(productId) || !Number.isSafeInteger(Number(productId))) {
+    return res.status(400).json({ error: 'Product ID must be a positive safe integer' })
+  }
+
+  try {
+    const { data, error } = await analysisReader
+      .from('price_history')
+      .select('offer_id, observed_at, cash_price, source')
+      .eq('product_id', productId)
+      .not('offer_id', 'is', null)
+      .order('observed_at', { ascending: false })
+      .limit(500)
+    if (error) throw error
+
+    return res.json((data || []).reverse().map((point) => ({
+      offerId: point.offer_id,
+      date: point.observed_at,
+      avgPrice: Number(point.cash_price),
+      minPrice: Number(point.cash_price),
+      source: point.source,
+    })))
+  } catch (error) {
+    console.error('Error fetching product price history:', error)
+    return res.status(500).json({ error: 'Error fetching product price history' })
+  }
+})
+
 app.get('/products', async (req, res) => {
   try {
     const search = String(req.query.search || '').trim()
@@ -2657,6 +2687,12 @@ app.get('/products', async (req, res) => {
       })
     } catch (error) {
       console.error('Supabase catalog pagination error:', error)
+      if (error?.code === '57014') {
+        return res.status(504).json({
+          error: 'Catalog query exceeded the database statement timeout',
+          code: 'CATALOG_QUERY_TIMEOUT',
+        })
+      }
       return res.status(500).json({ error: 'Error fetching products' })
     }
     const cacheHit = data?.cacheHit === true
@@ -2692,17 +2728,30 @@ async function loadFreshPriceUpdateLogs(database, productIds) {
 }
 
 async function refreshCurrentPriceStatuses(productIds) {
-  const analyses = await freshPriceStatusAnalyzer.analyzeProductIds(productIds)
+  const { analyses, unavailableProductIds } = await analyzePriceStatusBatchWithOriginOfferIsolation(
+    freshPriceStatusAnalyzer,
+    productIds,
+  )
   const rows = buildCurrentPriceStatusRows(analyses)
+  const expectedIds = new Set(productIds.map(String))
+  const unavailableIds = new Set(unavailableProductIds)
+  const actualIds = new Set(rows.map((row) => row.product_id))
+  if (unavailableIds.size !== unavailableProductIds.length
+    || rows.length !== analyses.length
+    || actualIds.size !== rows.length
+    || rows.length + unavailableIds.size !== expectedIds.size
+    || [...actualIds].some((id) => unavailableIds.has(id))
+    || [...actualIds, ...unavailableIds].some((id) => !expectedIds.has(id))) {
+    throw new Error('Fresh price analysis did not return one status or one explicit source-offer failure for every product')
+  }
+  if (unavailableProductIds.length) {
+    console.error('Unable to refresh products without a visible source-store offer', {
+      count: unavailableProductIds.length,
+      sampleProductIds: unavailableProductIds.slice(0, 10),
+    })
+  }
   if (durablePriceStatusQueueEnabled) {
     return rows
-  }
-  const expectedIds = new Set(productIds.map(String))
-  const actualIds = new Set(rows.map((row) => row.product_id))
-  if (rows.length !== expectedIds.size
-    || actualIds.size !== expectedIds.size
-    || [...expectedIds].some((productId) => !actualIds.has(productId))) {
-    throw new Error('Fresh price analysis did not produce exactly one persistable status for every product')
   }
 
   if (process.env.SUPABASE_SERVICE_ROLE_KEY) {
@@ -2780,8 +2829,51 @@ function serializeCurrentPriceStatus(status) {
   }
 }
 
+function serializeFreshPriceAnalysis(analysis) {
+  return {
+    product: { id: analysis.product.id },
+    classification: analysis.classification,
+    score: analysis.score,
+    offerScore: analysis.offerScore,
+    confidence: analysis.confidence,
+    confidencePercentage: analysis.confidencePercentage,
+    dataQuality: analysis.dataQuality,
+    analyzedAt: analysis.analyzedAt,
+    indicators: analysis.indicators,
+    references: analysis.references,
+    priceHistory: analysis.priceHistory,
+    pricePeriods: analysis.pricePeriods,
+    populatedPeriods: analysis.populatedPeriods,
+    evolutionAvailable: analysis.evolutionAvailable,
+    taxonomy: analysis.taxonomy,
+  }
+}
+
 app.get('/analysis/products/:productId', async (req, res) => {
   try {
+    if (req.query.refresh === 'true') {
+      const productId = String(req.params.productId)
+      if (!/^[1-9]\d*$/.test(productId) || !Number.isSafeInteger(Number(productId))) {
+        return res.status(400).json({ error: 'Product ID must be a positive safe integer' })
+      }
+      if (!supabaseAdmin) {
+        return res.status(503).json({
+          error: 'Fresh price analysis is not available',
+          detail: 'Configure SUPABASE_SERVICE_ROLE_KEY on the server to refresh stale product analysis',
+        })
+      }
+
+      const [analysis] = await freshPriceStatusAnalyzer.analyzeProductIds([productId])
+      if (!analysis) return res.status(404).json({ error: 'Product not found' })
+      if (durablePriceStatusQueueEnabled) {
+        await priceStatusQueue.enqueue([productId])
+      } else {
+        const savedCount = await saveCurrentPriceStatuses(supabaseAdmin, [analysis])
+        if (savedCount > 0) invalidateCatalogPageCache()
+      }
+      return res.json(serializeFreshPriceAnalysis(analysis))
+    }
+
     const { data, error } = await analysisReader
       .from('product_price_status')
       .select('product_id, classification, anomaly_score, offer_score, confidence, confidence_percentage, data_quality, analysis_details, analyzed_at')

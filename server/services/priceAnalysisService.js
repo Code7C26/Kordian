@@ -11,6 +11,27 @@ const PRICE_TOKEN_NORMALIZATION_SOURCE = 'price_token_normalization'
 const DISCO_PUBLIC_SEARCH_SOURCE = 'disco_public_search'
 const MAX_SOURCE_REFERENCE_AGE_MS = 30 * 24 * 60 * 60 * 1000
 
+function normalizeStoreName(value) {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '')
+}
+
+function findOriginOffers(product, offers) {
+  const sourceStore = normalizeStoreName(product.source)
+  const matchingOffers = sourceStore
+    ? offers.filter((offer) => normalizeStoreName(offer.supermarket || offer.supermarket_name) === sourceStore)
+    : []
+  if (sourceStore) return matchingOffers
+
+  const visibleStores = new Set(offers
+    .map((offer) => normalizeStoreName(offer.supermarket || offer.supermarket_name))
+    .filter(Boolean))
+  return visibleStores.size === 1 ? offers : []
+}
+
 function isScaleArtifactRatio(price, referencePrice, minimumRatio, maximumRatio) {
   if (!price || !referencePrice || price <= 0 || referencePrice <= 0) return false
   const ratio = Math.max(price, referencePrice) / Math.min(price, referencePrice)
@@ -149,12 +170,25 @@ async function analyzeProduct(product, products = [], history = [], categoryName
     .map((offer) => ({
       ...offer,
       price: normalizeDiscoStoredPrice(offer.cash_price, product.source),
+      listPrice: normalizeDiscoStoredPrice(offer.list_price, product.source),
       previousPrice: numeric(offer.previous_price),
     }))
     .filter((offer) => offer.price > 0)
-  const currentPrice = offers.length ? Math.min(...offers.map((offer) => offer.price)) : 0
+  const originOffers = findOriginOffers(product, offers)
+  if (!originOffers.length) {
+    const source = String(product.source || '').trim() || 'no definido'
+    const error = new Error(`Cannot classify product ${product.id}: no visible offer matches source "${source}"`)
+    error.code = 'PRICE_STATUS_ORIGIN_OFFER_MISSING'
+    throw error
+  }
+  const originOfferIds = new Set(originOffers
+    .map((offer) => String(offer.id ?? ''))
+    .filter(Boolean))
+  const originHistory = relevantHistory.filter((point) => originOfferIds.has(String(point.offer_id ?? '')))
+  const currentPrice = originOffers.length ? Math.min(...originOffers.map((offer) => offer.price)) : 0
+  const hasVerifiedOffer = originOffers.some((offer) => offer.listPrice > offer.price)
   const behavior = analysis.analyzePriceBehavior({
-    history: relevantHistory.map((point) => ({ date: point.observed_at, avgPrice: point.cash_price })),
+    history: originHistory.map((point) => ({ date: point.observed_at, avgPrice: point.cash_price })),
     offers,
     currentPrice,
     inflationRate: status.getCategoryInflationRate(categoryName),
@@ -162,7 +196,7 @@ async function analyzeProduct(product, products = [], history = [], categoryName
   })
   const historicalAverage = behavior.previousPrice || 0
   const marketAverage = behavior.market.median || behavior.market.average || 0
-  const effectiveCurrentPrice = behavior.market.minimum || currentPrice
+  const effectiveCurrentPrice = currentPrice
   const supermarketCount = new Set(offers
     .map((offer) => String(offer.supermarket || offer.supermarket_name || '').trim().toLowerCase())
     .filter(Boolean)).size
@@ -179,12 +213,13 @@ async function analyzeProduct(product, products = [], history = [], categoryName
       && trustedReferenceCount > 0
       ? ((normalizedCurrentPrice - references.referencePrice) / references.referencePrice) * 100
       : null,
-    dataPoints: relevantHistory.length,
+    dataPoints: originHistory.length,
     analysis: behavior,
     supermarketCount,
     comparableCount: trustedReferenceCount,
+    verifiedOffer: hasVerifiedOffer,
   })
-  const pricePeriods = buildPricePeriods(relevantHistory)
+  const pricePeriods = buildPricePeriods(originHistory)
   const populatedPeriods = pricePeriods.filter((period) => period.recordCount > 0).length
 
   return {
@@ -200,7 +235,7 @@ async function analyzeProduct(product, products = [], history = [], categoryName
       reasons: classificationResult.reasons,
     },
     references,
-    priceHistory: relevantHistory.map((point) => ({
+    priceHistory: originHistory.map((point) => ({
       date: point.observed_at,
       offerId: point.offer_id,
       avgPrice: numeric(point.cash_price),

@@ -1,6 +1,6 @@
 const crypto = require('node:crypto')
 
-const PRICE_STATUS_RULES_VERSION = '2026-11-25-v5'
+const PRICE_STATUS_RULES_VERSION = '2026-12-01-v12'
 const PRICE_STATUS_BATCH_SIZE = 100
 const PRICE_STATUS_REFRESH_RETRY_DELAY_MS = 60 * 1000
 
@@ -233,6 +233,43 @@ function createPriceStatusRefreshQueue({
   }
 }
 
+async function analyzePriceStatusBatchWithOriginOfferIsolation(analyzer, productIds) {
+  if (!analyzer || typeof analyzer.analyzeProductIds !== 'function') {
+    throw new TypeError('analyzer.analyzeProductIds must be a function')
+  }
+  if (!Array.isArray(productIds)) {
+    throw new TypeError('productIds must be an array')
+  }
+
+  const unavailableProductIds = new Set()
+  async function analyzeBatch(ids) {
+    if (!ids.length) return []
+    try {
+      const analyses = await analyzer.analyzeProductIds(ids)
+      if (!Array.isArray(analyses)) {
+        throw new TypeError('analyzeProductIds must return an array')
+      }
+      return analyses
+    } catch (error) {
+      if (error?.code !== 'PRICE_STATUS_ORIGIN_OFFER_MISSING') throw error
+      if (ids.length === 1) {
+        unavailableProductIds.add(String(ids[0]))
+        return []
+      }
+
+      const midpoint = Math.ceil(ids.length / 2)
+      const [first, second] = await Promise.all([
+        analyzeBatch(ids.slice(0, midpoint)),
+        analyzeBatch(ids.slice(midpoint)),
+      ])
+      return first.concat(second)
+    }
+  }
+
+  const analyses = await analyzeBatch(productIds)
+  return { analyses, unavailableProductIds: [...unavailableProductIds] }
+}
+
 // A full details check downloads analysis_details for every product. Keep it
 // optional for startup scans; enable it after changing the details schema.
 async function enqueueIncompletePriceStatuses(
@@ -336,6 +373,7 @@ module.exports = {
   PRICE_STATUS_RULES_VERSION,
   buildPriceFingerprint,
   buildCurrentPriceStatusRows,
+  analyzePriceStatusBatchWithOriginOfferIsolation,
   isPersistablePriceStatusRow,
   createPriceStatusRefreshQueue,
   enqueueIncompletePriceStatuses,

@@ -1,11 +1,8 @@
-import { calculateMedian } from './priceStatus.js'
+import { calculateInflationForDays, calculateMedian, PRICE_CLASSIFICATION_CONFIG } from './priceStatus.js'
+
+export { calculateInflationForDays }
 
 const asNumber = (value) => Number.isFinite(Number(value)) ? Number(value) : 0
-
-export function calculateInflationForDays(annualizedThreeMonthRate, days) {
-  if (!annualizedThreeMonthRate || !days || days <= 0) return 0
-  return (Math.pow(1 + annualizedThreeMonthRate / 100, days / 90) - 1) * 100
-}
 
 export function analyzePriceHistory(history = [], { currentPrice = 0, inflationRate = 0, comparableVariation = null } = {}) {
   const points = history
@@ -62,9 +59,9 @@ export function analyzePriceHistory(history = [], { currentPrice = 0, inflationR
     ? increases.reduce((total, change) => total + change.percentage / change.days, 0) / increases.length
     : 0
   const signals = []
-  if (recentVariation > 15 && recentPeriodDays <= 30) signals.push('aumento_abrupto_reciente')
-  if (inflationDeviation > 10) signals.push('supera_inflacion')
-  if (comparableDeviation != null && comparableDeviation > 10) signals.push('supera_comparables')
+  if (recentVariation > PRICE_CLASSIFICATION_CONFIG.abruptIncrease && recentPeriodDays <= 30) signals.push('aumento_abrupto_reciente')
+  if (inflationDeviation > PRICE_CLASSIFICATION_CONFIG.inflationDeviation) signals.push('supera_inflacion')
+  if (comparableDeviation != null && comparableDeviation > PRICE_CLASSIFICATION_CONFIG.comparableDeviation) signals.push('supera_comparables')
   if (increases.length >= 2) signals.push('multiples_aumentos')
 
   return {

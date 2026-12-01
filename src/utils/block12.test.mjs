@@ -125,7 +125,7 @@ assert.equal(newProduct.subcategoryId, 'golosinas');
 
 // Missing inputs return finite, user-safe values instead of NaN/null leakage.
 const missingData = classify({ currentPrice: 0, marketAverage: 0, dataPoints: 0, supermarketCount: 0, comparableCount: 0 });
-assert.equal(missingData.status, 'INFORMACION_INSUFICIENTE');
+assert.equal(missingData.status, 'PRECIO_NORMAL');
 assert.equal(Number.isFinite(missingData.score), true);
 assert.equal(Number.isFinite(missingData.confidencePercentage ?? 0), true);
 assert.equal(missingData.reasons.includes('NaN'), false);

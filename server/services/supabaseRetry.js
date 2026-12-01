@@ -9,11 +9,13 @@ const TRANSIENT_NETWORK_CODES = new Set([
 ])
 
 function isTransientSupabaseError(error) {
+  const code = error?.code || error?.cause?.code || error?.cause?.cause?.code
+  if (code === '57014') return false
+
   const status = Number(error?.status || error?.statusCode || error?.response?.status)
   if (TRANSIENT_HTTP_STATUSES.has(status)) return true
   if (status >= 500 && status <= 599) return true
 
-  const code = error?.code || error?.cause?.code || error?.cause?.cause?.code
   if (typeof code === 'string'
     && (TRANSIENT_NETWORK_CODES.has(code) || code.startsWith('UND_ERR_'))) {
     return true

@@ -115,11 +115,11 @@ test('existing products without offers are still analyzed rather than treated as
   }
   const analyzer = createAnalyzer(state, ({ product }) => ({
     product,
-    classification: product.offers.length ? 'OFERTA' : 'INFORMACION_INSUFICIENTE',
+    classification: product.offers.length ? 'OFERTA' : 'PRECIO_NORMAL',
   }))
 
   const [result] = await analyzer.analyzeProductIds([1])
-  assert.equal(result.classification, 'INFORMACION_INSUFICIENTE')
+  assert.equal(result.classification, 'PRECIO_NORMAL')
 })
 
 test('missing products reject instead of producing an empty successful result', async () => {

@@ -33,11 +33,15 @@ test('shares pending requests and returns cached catalog responses', async () =>
 
 test('does not cache failed catalog responses', async () => {
   const url = `https://catalog.test/products?failure=${Date.now()}`
-  const fetchImpl = async () => ({ ok: false, status: 503 })
+  const fetchImpl = async () => ({
+    ok: false,
+    status: 503,
+    json: async () => ({ error: 'Service unavailable' }),
+  })
 
   await assert.rejects(
     fetchCachedCatalogResponse(url, { fetchImpl }),
-    (error) => error.status === 503 && /503/.test(error.message),
+    (error) => error.status === 503 && error.message === 'Service unavailable',
   )
   assert.equal(readCachedCatalogResponse(url), null)
 })
@@ -47,7 +51,9 @@ test('retries a transient server error once for a catalog product page', async (
   let requestCount = 0
   const fetchImpl = async () => {
     requestCount += 1
-    if (requestCount === 1) return { ok: false, status: 503 }
+    if (requestCount === 1) {
+      return { ok: false, status: 503, json: async () => ({ error: 'Service unavailable' }) }
+    }
     return { ok: true, json: async () => ({ data: ['product'] }) }
   }
 
@@ -60,10 +66,44 @@ test('does not retry non-server errors for catalog product pages', async () => {
   let requestCount = 0
   const fetchImpl = async () => {
     requestCount += 1
-    return { ok: false, status: 400 }
+    return { ok: false, status: 400, json: async () => ({ error: 'Bad request' }) }
   }
 
   await assert.rejects(fetchCatalogProductPage(url, { fetchImpl }), (error) => error.status === 400)
+  assert.equal(requestCount, 1)
+})
+
+test('does not repeat catalog queries after an application server error', async () => {
+  const url = `https://catalog.test/products?server-error=${Date.now()}`
+  let requestCount = 0
+  const fetchImpl = async () => {
+    requestCount += 1
+    return { ok: false, status: 500, json: async () => ({ error: 'Internal error' }) }
+  }
+
+  await assert.rejects(fetchCatalogProductPage(url, { fetchImpl }), (error) => error.status === 500)
+  assert.equal(requestCount, 1)
+})
+
+test('does not retry a database timeout and preserves its code for the UI', async () => {
+  const url = `https://catalog.test/products?timeout-code=${Date.now()}`
+  let requestCount = 0
+  const fetchImpl = async () => {
+    requestCount += 1
+    return {
+      ok: false,
+      status: 504,
+      json: async () => ({
+        error: 'Catalog query exceeded the database statement timeout',
+        code: 'CATALOG_QUERY_TIMEOUT',
+      }),
+    }
+  }
+
+  await assert.rejects(
+    fetchCatalogProductPage(url, { fetchImpl }),
+    (error) => error.status === 504 && error.code === 'CATALOG_QUERY_TIMEOUT',
+  )
   assert.equal(requestCount, 1)
 })
 
@@ -91,14 +131,19 @@ test('caches a group of catalog pages from one larger response', async () => {
   })
   const sixthPageUrl = url.replace('page=1', 'page=6')
   const sixthPage = await fetchCatalogProductPageGroup(sixthPageUrl, { fetchImpl })
+  const lastPageUrl = url.replace('page=1', 'page=7')
+  const lastPage = await fetchCatalogProductPageGroup(lastPageUrl, { fetchImpl })
 
   assert.deepEqual(firstPage.data.map((product) => product.id), Array.from({ length: 20 }, (_, index) => index + 1))
   assert.deepEqual(secondPage.data.map((product) => product.id), Array.from({ length: 20 }, (_, index) => index + 21))
   assert.deepEqual(sixthPage.data.map((product) => product.id), Array.from({ length: 20 }, (_, index) => index + 101))
+  assert.deepEqual(lastPage.data.map((product) => product.id), [121, 122, 123])
   assert.equal(firstPage.total, 123)
   assert.equal(secondPage.page, 2)
   assert.equal(sixthPage.page, 6)
-  assert.equal(requestCount, 2)
+  assert.equal(lastPage.page, 7)
+  assert.equal(lastPage.limit, 20)
+  assert.equal(requestCount, 3)
 })
 
 test('expires cached catalog responses', async () => {

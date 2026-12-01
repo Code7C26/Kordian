@@ -32,6 +32,18 @@ test('does not retry permanent database errors', async () => {
   assert.equal(calls, 1)
 })
 
+test('does not retry PostgreSQL statement timeouts returned as HTTP 500', async () => {
+  const error = { status: 500, code: '57014', message: 'canceling statement due to statement timeout' }
+  let calls = 0
+
+  await assert.rejects(withSupabaseRetry(async () => {
+    calls += 1
+    throw error
+  }, { baseDelayMs: 0 }), (actual) => actual === error)
+
+  assert.equal(calls, 1)
+})
+
 test('stops after the configured attempt limit', async () => {
   const error = { cause: { code: 'ECONNRESET' } }
   let calls = 0

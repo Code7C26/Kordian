@@ -12,9 +12,15 @@ import { filterDisplayPriceHistory } from '../utils/priceHistoryDisplay.js';
 import { applyDiscoPromotionToOffers } from '../utils/discoPromotionDisplay.js';
 import { useSelectedCity } from '../contexts/SelectedCityContext.jsx';
 import { fetchSupermarketLocations } from '../services/supermarketLocations.js';
+import { fetchProductPriceHistory } from '../services/analysisApi.js';
 
-export function ComparisonModal({ product, stores = [], analysisLoadState = 'idle', onClose, onAddToBasket, onRemoveFromBasket, getBasketQuantity, onExplain, onReportPriceInflated }) {
+export function ComparisonModal({ product, stores = [], onClose, onAddToBasket, onRemoveFromBasket, getBasketQuantity, onExplain, onReportPriceInflated }) {
   const [selectedPeriod, setSelectedPeriod] = useState(null);
+  const [priceHistoryRequest, setPriceHistoryRequest] = useState({
+    productId: '',
+    records: null,
+    error: null,
+  });
   const [discoPromotionCheck, setDiscoPromotionCheck] = useState({ key: '', status: 'idle', promotion: null });
   const [locationDialog, setLocationDialog] = useState(null);
   const locationRequestId = useRef(0);
@@ -22,6 +28,7 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
   const { language, t } = useLanguage();
   const translateProductName = useProductNameTranslator([product?.name]);
   const dateLocale = language === 'en' ? 'en-US' : 'es-AR';
+  const productId = product?.id === null || product?.id === undefined ? '' : String(product.id);
   const storeImages = new Map(stores.map((store) => [
     String(store.name || '').trim().toLocaleLowerCase(),
     store.image,
@@ -48,6 +55,34 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
     && discoEan
     ? JSON.stringify([discoSourceUrl, discoEan])
     : '';
+
+  useEffect(() => {
+    if (!productId) {
+      setPriceHistoryRequest({ productId: '', records: null, error: null });
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    setPriceHistoryRequest({ productId, records: null, error: null });
+    fetchProductPriceHistory(
+      apiUrl(`/products/${encodeURIComponent(productId)}/price-history`),
+      { signal: controller.signal },
+    )
+      .then((records) => {
+        if (active) setPriceHistoryRequest({ productId, records, error: null });
+      })
+      .catch((error) => {
+        if (!active || error.name === 'AbortError') return;
+        console.error('No se pudo cargar el historial completo del producto:', error);
+        setPriceHistoryRequest({ productId, records: null, error });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [productId]);
 
   useEffect(() => {
     if (!promotionKey) {
@@ -130,8 +165,20 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
     promotionKey
     && (activePromotionCheck.status !== 'ready' || activePromotionCheck.promotion?.conditionsVerified === false),
   );
-  const rawHistory = Array.isArray(product.priceHistory) ? product.priceHistory : [];
-  const history = filterDisplayPriceHistory(rawHistory, sortedStores);
+  const historyRequestMatchesProduct = priceHistoryRequest.productId === productId;
+  const hasCompleteHistory = historyRequestMatchesProduct && Array.isArray(priceHistoryRequest.records);
+  const rawHistory = hasCompleteHistory
+    ? priceHistoryRequest.records
+    : Array.isArray(product.priceHistory) ? product.priceHistory : [];
+  const activeOfferIds = new Set(sortedStores
+    .map((offer) => offer.id)
+    .filter((offerId) => offerId !== null && offerId !== undefined)
+    .map(String));
+  const linkedHistory = rawHistory.filter((point) => {
+    const offerId = point.offerId ?? point.offer_id;
+    return offerId === null || offerId === undefined || activeOfferIds.has(String(offerId));
+  });
+  const history = filterDisplayPriceHistory(linkedHistory, sortedStores);
   const hasFilteredHistory = history.length !== rawHistory.length;
   const serverPeriods = Array.isArray(product.analysis?.pricePeriods) ? product.analysis.pricePeriods : [];
   const historyByDate = history
@@ -180,7 +227,7 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
         ? ((period.avgPrice - periods[index - 1].avgPrice) / periods[index - 1].avgPrice) * 100
         : null,
     }));
-  const displayPeriods = !hasFilteredHistory && serverPeriods.length === 4 ? serverPeriods.map((period) => ({
+  const displayPeriods = !hasCompleteHistory && !hasFilteredHistory && serverPeriods.length === 4 ? serverPeriods.map((period) => ({
     ...period,
     avgPrice: period.averagePrice || 0,
     minPrice: period.minimumPrice || 0,
@@ -189,20 +236,13 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
   const hasHistoryReferences = visiblePeriods.length > 0;
   const evolutionAvailable = visiblePeriods.length >= 2;
   const maxHistPrice = hasHistoryReferences ? Math.max(...visiblePeriods.map((point) => point.avgPrice || 0)) : 1;
-  const isPriceStatusUnconfirmed = product.priceStatusPending
-    || !product.analysis
-    || ['loading', 'stale', 'error'].includes(analysisLoadState)
-  const isOffer = !isPriceStatusUnconfirmed && product.status === 'OFERTA';
-  const isInflated = !isPriceStatusUnconfirmed && (product.status === 'INFLADO' || product.status === 'AUMENTO_ATIPICO');
-  const statusLabel = isPriceStatusUnconfirmed
-    ? t(['error', 'loaded'].includes(analysisLoadState) ? 'Estado no disponible' : 'Analizando...')
-    : t(isOffer
-      ? 'En oferta'
-      : isInflated
-        ? 'Inflado'
-        : product.status === 'INFORMACION_INSUFICIENTE' || !product.status
-          ? 'Información insuficiente'
-          : 'En precio');
+  const isOffer = product.status === 'OFERTA';
+  const isInflated = product.status === 'INFLADO' || product.status === 'AUMENTO_ATIPICO';
+  const statusLabel = t(isOffer
+    ? 'En oferta'
+    : isInflated
+      ? 'Inflado'
+      : 'En precio');
   const selectedPeriodRecords = selectedPeriod
     ? datedHistory
       .map((record) => ({ ...record, price: Number(record.avgPrice || record.minPrice || 0) }))
@@ -400,6 +440,12 @@ export function ComparisonModal({ product, stores = [], analysisLoadState = 'idl
               <div>
                 <h4 className="font-bold text-sm text-stone-900 dark:text-white flex items-center gap-2"><Calendar className="w-4 h-4 text-sky-600 dark:text-sky-400" /> <span>{t('Historial de Precios (Hasta 90 días)')}</span></h4>
                 <p className="text-xs text-stone-500 dark:text-stone-400">{t('Evolución del precio promedio y mejor precio encontrado')}</p>
+                {historyRequestMatchesProduct && priceHistoryRequest.records === null && !priceHistoryRequest.error && (
+                  <p className="text-xs text-stone-500 dark:text-stone-400" role="status">{t('Cargando historial de todos los comercios...')}</p>
+                )}
+                {historyRequestMatchesProduct && priceHistoryRequest.error && (
+                  <p className="text-xs text-amber-700 dark:text-amber-300" role="status">{t('No se pudo cargar el historial completo por comercio; se muestran los registros disponibles del análisis.')}</p>
+                )}
               </div>
               <div className="flex flex-col items-end gap-1">
                 <span className="text-xs font-semibold px-2.5 py-1 bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 rounded-lg">{t('Ref. Promedio:')} {formatCurrency(product.avgMarketPrice || 0)}</span>

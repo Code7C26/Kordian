@@ -2,8 +2,7 @@ import { useCallback, useState } from 'react'
 import { Check, ChevronLeft, ChevronRight, RefreshCw, RotateCcw, X } from 'lucide-react'
 import { adminFetch, readApiResponse } from '../config/api.js'
 import { useLanguage } from '../contexts/LanguageContext.jsx'
-
-const PAGE_SIZE = 20
+import { PRODUCTS_PER_PAGE } from '../utils/pagination.js'
 
 const STATUS_OPTIONS = [
   { value: 'pending', label: 'Pendientes' },
@@ -33,7 +32,7 @@ export default function CatalogTaxonomyReviewPanel({ categories, taxonomy }) {
     try {
       const params = new URLSearchParams({
         page: String(nextPage),
-        limit: String(PAGE_SIZE),
+        limit: String(PRODUCTS_PER_PAGE),
         status: nextStatus,
       })
       if (refresh) params.set('refresh', 'true')
@@ -142,7 +141,7 @@ export default function CatalogTaxonomyReviewPanel({ categories, taxonomy }) {
           </label>
           <div className="flex items-center gap-3 text-sm text-stone-500 dark:text-stone-400">
             {generatedAt && <span>{t('Generado')}: {new Date(generatedAt).toLocaleString(language === 'en' ? 'en-US' : 'es-AR')}</span>}
-            <span>{total ? `${(page - 1) * PAGE_SIZE + 1}-${Math.min(page * PAGE_SIZE, total)} ${t('de')} ${total}` : t('Sin resultados')}</span>
+            <span>{total ? `${(page - 1) * PRODUCTS_PER_PAGE + 1}-${Math.min(page * PRODUCTS_PER_PAGE, total)} ${t('de')} ${total}` : t('Sin resultados')}</span>
           </div>
         </div>
       )}
