@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 import { Capacitor } from '@capacitor/core'
 import { LocalNotifications } from '@capacitor/local-notifications'
 import { PushNotifications } from '@capacitor/push-notifications'
-import { apiUrl } from '../config/api.js'
+import { apiUrl, customerApiFetch } from '../config/api.js'
 import { useLanguage } from './LanguageContext.jsx'
 import {
   clearCustomerSession,
@@ -35,7 +35,7 @@ async function requestCustomerJson(path, accessToken, options = {}) {
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  const response = await fetch(apiUrl(path), { ...options, headers })
+  const response = await customerApiFetch(path, { ...options, headers })
   const payload = await response.json().catch(() => ({}))
   if (response.status === 404) {
     throw new Error('El servidor todavía no tiene activada esta función. Actualiza el backend.')
@@ -63,6 +63,19 @@ export function CustomerAuthProvider({ children }) {
   const pushTokenRegistrationRef = useRef(Promise.resolve())
   const pushLifecycleRef = useRef(Promise.resolve())
   const pushRegistrationEnabledRef = useRef(false)
+  const favoritesStateRef = useRef({
+    accountId: session?.user?.id || null,
+    ids: [],
+  })
+  const favoriteOverridesRef = useRef(new Map())
+  const favoriteWriteQueuesRef = useRef(new Map())
+
+  const setAccountFavorites = (accountId, ids) => {
+    const normalizedIds = [...new Set(ids.map(String))]
+    favoritesStateRef.current = { accountId, ids: normalizedIds }
+    setFavorites(normalizedIds)
+    setFavoritesAccountId(accountId)
+  }
 
   useEffect(() => {
     if (!logoutNotice) return undefined
@@ -144,8 +157,9 @@ export function CustomerAuthProvider({ children }) {
 
   useEffect(() => {
     if (!session?.access_token) {
-      setFavorites([])
-      setFavoritesAccountId(null)
+      setAccountFavorites(null, [])
+      favoriteOverridesRef.current.clear()
+      favoriteWriteQueuesRef.current.clear()
       setFavoritesError('')
       setFavoritesLoading(false)
       return undefined
@@ -153,29 +167,46 @@ export function CustomerAuthProvider({ children }) {
 
     let active = true
     const accountId = session.user?.id || null
+    const controller = new AbortController()
+    const timeoutId = window.setTimeout(() => {
+      controller.abort(new DOMException('Loading customer favorites timed out', 'TimeoutError'))
+    }, 15_000)
     setFavoritesLoading(true)
     setFavoritesError('')
-    requestCustomerJson('/customer/favorites', session.access_token)
+    requestCustomerJson('/customer/favorites', session.access_token, { signal: controller.signal })
       .then((result) => {
-        if (active) {
-          setFavorites(result.ids.map(String))
-          setFavoritesAccountId(accountId)
+        if (!active) return
+        const accountPrefix = `${accountId}:`
+        const mergedIds = new Set(result.ids.map(String))
+        for (const [key, isFavorite] of favoriteOverridesRef.current) {
+          if (!key.startsWith(accountPrefix)) continue
+          const productId = key.slice(accountPrefix.length)
+          if (isFavorite) mergedIds.add(productId)
+          else mergedIds.delete(productId)
+          favoriteOverridesRef.current.delete(key)
         }
+        setAccountFavorites(accountId, [...mergedIds])
       })
       .catch((error) => {
+        if (!active) return
         console.error('Customer favorites could not be loaded', error)
-        if (active) {
-          setFavorites([])
-          setFavoritesAccountId(accountId)
-          setFavoritesError(error.message || 'No se pudieron cargar los favoritos.')
-        }
+        const currentIds = favoritesStateRef.current.accountId === accountId
+          ? favoritesStateRef.current.ids
+          : []
+        setAccountFavorites(accountId, currentIds)
+        setFavoritesError(error.name === 'AbortError' || error.name === 'TimeoutError'
+          ? 'La carga de tus favoritos tardó demasiado. Intenta nuevamente.'
+          : error.message || 'No se pudieron cargar los favoritos.')
       })
       .finally(() => {
+        window.clearTimeout(timeoutId)
         if (active) setFavoritesLoading(false)
       })
 
     return () => {
       active = false
+      window.clearTimeout(timeoutId)
+      controller.abort()
     }
   }, [session?.access_token, session?.user?.id])
 
@@ -199,7 +230,10 @@ export function CustomerAuthProvider({ children }) {
     let active = true
     let refreshPromise = null
     let sessionRenewed = false
+    let notificationRequestInFlight = false
     const loadNotifications = async () => {
+      if (!active || document.visibilityState !== 'visible' || notificationRequestInFlight) return
+      notificationRequestInFlight = true
       try {
         const result = await requestCustomerJson('/customer/notifications', session.access_token)
         if (active) setPendingNotificationCount(Array.isArray(result) ? result.length : 0)
@@ -245,14 +279,21 @@ export function CustomerAuthProvider({ children }) {
           return
         }
         console.error('Customer notifications could not be loaded', error)
+      } finally {
+        notificationRequestInFlight = false
       }
     }
 
-    loadNotifications()
-    const intervalId = window.setInterval(loadNotifications, 30000)
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void loadNotifications()
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    if (document.visibilityState === 'visible') void loadNotifications()
+    const intervalId = window.setInterval(loadNotifications, 60000)
     return () => {
       active = false
       window.clearInterval(intervalId)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
   }, [session?.access_token, session?.refresh_token])
 
@@ -347,20 +388,70 @@ export function CustomerAuthProvider({ children }) {
     const normalizedId = String(productId)
     if (!session?.access_token) throw new Error('Inicia sesión para guardar favoritos en tu cuenta.')
 
-    const accountFavorites = favoritesAccountId === session.user?.id ? favorites : []
+    const accountId = session.user?.id || null
+    const currentState = favoritesStateRef.current
+    const accountFavorites = currentState.accountId === accountId ? currentState.ids : []
     const isFavorite = accountFavorites.includes(normalizedId)
-    await requestCustomerJson(
-      isFavorite ? `/customer/favorites/${encodeURIComponent(normalizedId)}` : '/customer/favorites',
-      session.access_token,
-      isFavorite
-        ? { method: 'DELETE' }
-        : { method: 'POST', body: JSON.stringify({ productId: normalizedId }) },
-    )
-    setFavorites((current) => isFavorite
-      ? current.filter((id) => id !== normalizedId)
-      : current.includes(normalizedId) ? current : [...current, normalizedId])
-    setFavoritesAccountId(session.user?.id || null)
+    const shouldBeFavorite = !isFavorite
+    const nextFavorites = shouldBeFavorite
+      ? [...accountFavorites, normalizedId]
+      : accountFavorites.filter((id) => id !== normalizedId)
+    const overrideKey = `${accountId}:${normalizedId}`
+    setAccountFavorites(accountId, nextFavorites)
+    favoriteOverridesRef.current.set(overrideKey, shouldBeFavorite)
     setFavoritesError('')
+
+    let writeQueue = favoriteWriteQueuesRef.current.get(overrideKey)
+    if (!writeQueue) {
+      writeQueue = { promise: Promise.resolve(), persistedFavorite: isFavorite }
+      favoriteWriteQueuesRef.current.set(overrideKey, writeQueue)
+    }
+    const synchronizeFavorite = async () => {
+      const latestState = favoritesStateRef.current
+      if (latestState.accountId !== accountId) return
+      const latestDesiredState = latestState.ids.includes(normalizedId)
+      if (latestDesiredState === writeQueue.persistedFavorite) return
+      await requestCustomerJson(
+        latestDesiredState ? '/customer/favorites' : `/customer/favorites/${encodeURIComponent(normalizedId)}`,
+        session.access_token,
+        latestDesiredState
+          ? { method: 'POST', body: JSON.stringify({ productId: normalizedId }) }
+          : { method: 'DELETE' },
+      )
+      writeQueue.persistedFavorite = latestDesiredState
+    }
+    const writeRequest = writeQueue.promise.then(synchronizeFavorite, synchronizeFavorite)
+    writeQueue.promise = writeRequest
+    try {
+      await writeRequest
+    } catch (error) {
+      if (favoriteWriteQueuesRef.current.get(overrideKey) === writeQueue
+        && writeQueue.promise === writeRequest) {
+        const latestState = favoritesStateRef.current
+        if (latestState.accountId === accountId) {
+          const currentlyFavorite = latestState.ids.includes(normalizedId)
+          if (currentlyFavorite !== writeQueue.persistedFavorite) {
+            const rolledBackIds = writeQueue.persistedFavorite
+              ? [...latestState.ids, normalizedId]
+              : latestState.ids.filter((id) => id !== normalizedId)
+            setAccountFavorites(accountId, rolledBackIds)
+            favoriteOverridesRef.current.set(overrideKey, writeQueue.persistedFavorite)
+          }
+        }
+      }
+      throw error
+    } finally {
+      if (favoriteWriteQueuesRef.current.get(overrideKey) === writeQueue
+        && writeQueue.promise === writeRequest) {
+        const latestState = favoritesStateRef.current
+        const currentlyFavorite = latestState.accountId === accountId
+          && latestState.ids.includes(normalizedId)
+        if (latestState.accountId !== accountId || currentlyFavorite === writeQueue.persistedFavorite) {
+          favoriteWriteQueuesRef.current.delete(overrideKey)
+          if (!favoritesLoading) favoriteOverridesRef.current.delete(overrideKey)
+        }
+      }
+    }
   }
 
   const signUp = async ({ username, email, password }) => {
@@ -454,8 +545,9 @@ export function CustomerAuthProvider({ children }) {
     clearCustomerSession()
     setSession(null)
     setProfile(null)
-    setFavorites([])
-    setFavoritesAccountId(null)
+    setAccountFavorites(null, [])
+    favoriteOverridesRef.current.clear()
+    favoriteWriteQueuesRef.current.clear()
     if (showNotice && hadSession) setLogoutNotice(true)
   }
 

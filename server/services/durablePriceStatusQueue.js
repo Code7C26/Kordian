@@ -1,5 +1,6 @@
 const DEFAULT_BATCH_SIZE = 25
 const DEFAULT_POLL_INTERVAL_MS = 5000
+const DEFAULT_IDLE_POLL_INTERVAL_MS = 60_000
 const DEFAULT_LEASE_SECONDS = 300
 const { isPersistablePriceStatusRow } = require('./currentPriceStatus')
 
@@ -16,6 +17,7 @@ function createDurablePriceStatusRefreshQueue({
   refreshBatch,
   batchSize = DEFAULT_BATCH_SIZE,
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
+  idlePollIntervalMs = DEFAULT_IDLE_POLL_INTERVAL_MS,
   leaseSeconds = DEFAULT_LEASE_SECONDS,
   onStatusSaved = () => {},
   logger = console,
@@ -31,6 +33,9 @@ function createDurablePriceStatusRefreshQueue({
   }
   if (!Number.isInteger(pollIntervalMs) || pollIntervalMs < 1) {
     throw new TypeError('pollIntervalMs must be a positive integer')
+  }
+  if (!Number.isInteger(idlePollIntervalMs) || idlePollIntervalMs < pollIntervalMs) {
+    throw new TypeError('idlePollIntervalMs must be an integer greater than or equal to pollIntervalMs')
   }
   if (!Number.isInteger(leaseSeconds) || leaseSeconds < 30 || leaseSeconds > 3600) {
     throw new TypeError('leaseSeconds must be an integer between 30 and 3600')
@@ -51,7 +56,12 @@ function createDurablePriceStatusRefreshQueue({
   }
 
   function schedule(delay = pollIntervalMs) {
-    if (!started || stopped || timer) return
+    if (!started || stopped) return
+    if (timer) {
+      if (delay !== 0) return
+      clearTimeout(timer)
+      timer = null
+    }
     timer = setTimeout(() => {
       timer = null
       void processNextBatch()
@@ -185,7 +195,7 @@ function createDurablePriceStatusRefreshQueue({
       return result
     } finally {
       running = false
-      schedule()
+      schedule(result.claimed ? pollIntervalMs : idlePollIntervalMs)
     }
   }
 

@@ -24,6 +24,102 @@ import LoginRequiredNotice from '../components/LoginRequiredNotice.jsx'
 const ITEM_SEARCH_LIMIT = 20
 const ITEM_SEARCH_MIN_LENGTH = 2
 const ITEM_SEARCH_DEBOUNCE_MS = 150
+const SHARED_LIST_CACHE_KEY = 'kordian:shared-lists:v1'
+const SHARED_LIST_CACHE_TTL_MS = 5 * 60 * 1000
+const sharedListsByUser = new Map()
+const sharedListDetailsByUser = new Map()
+const sharedListCacheLoadedForUsers = new Set()
+
+function persistSharedListCacheForUser(userId) {
+  if (!userId) return
+  const userKey = String(userId)
+  try {
+    sessionStorage.setItem(`${SHARED_LIST_CACHE_KEY}:${userKey}`, JSON.stringify({
+      savedAt: Date.now(),
+      lists: sharedListsByUser.get(userKey) || [],
+      details: [...(sharedListDetailsByUser.get(userKey)?.values() || [])],
+    }))
+  } catch (error) {
+    console.error('Could not cache shared lists for this browser session', error)
+  }
+}
+
+function readSharedListCacheForUser(userId) {
+  if (!userId) return null
+  const userKey = String(userId)
+  if (sharedListCacheLoadedForUsers.has(userKey)) {
+    return sharedListsByUser.has(userKey)
+      ? {
+          lists: sharedListsByUser.get(userKey),
+          details: sharedListDetailsByUser.get(userKey) || new Map(),
+        }
+      : null
+  }
+
+  sharedListCacheLoadedForUsers.add(userKey)
+  try {
+    const serializedCache = sessionStorage.getItem(`${SHARED_LIST_CACHE_KEY}:${userKey}`)
+    if (!serializedCache) return null
+    const cache = JSON.parse(serializedCache)
+    if (
+      !Number.isFinite(cache.savedAt)
+      || Date.now() - cache.savedAt > SHARED_LIST_CACHE_TTL_MS
+      || !Array.isArray(cache.lists)
+    ) {
+      sessionStorage.removeItem(`${SHARED_LIST_CACHE_KEY}:${userKey}`)
+      return null
+    }
+
+    const lists = cache.lists.filter((list) => list && list.id && typeof list.name === 'string')
+    const details = new Map((Array.isArray(cache.details) ? cache.details : [])
+      .filter((list) => list && list.id && Array.isArray(list.items))
+      .map((list) => [String(list.id), list]))
+    sharedListsByUser.set(userKey, lists)
+    sharedListDetailsByUser.set(userKey, details)
+    return { lists, details }
+  } catch (error) {
+    console.error('Could not read cached shared lists for this browser session', error)
+    return null
+  }
+}
+
+function cacheSharedListsForUser(userId, lists) {
+  if (!userId) return
+  const userKey = String(userId)
+  sharedListCacheLoadedForUsers.add(userKey)
+  sharedListsByUser.set(userKey, lists)
+  const userLists = sharedListDetailsByUser.get(userKey)
+  if (userLists) {
+    const listIds = new Set(lists.map((list) => String(list.id)))
+    for (const listId of userLists.keys()) {
+      if (!listIds.has(listId)) userLists.delete(listId)
+    }
+  }
+  persistSharedListCacheForUser(userKey)
+}
+
+function cacheSharedListForUser(userId, list) {
+  if (!userId || !list?.id) return
+  const userKey = String(userId)
+  let userLists = sharedListDetailsByUser.get(userKey)
+  if (!userLists) {
+    userLists = new Map()
+    sharedListDetailsByUser.set(userKey, userLists)
+  }
+  userLists.set(String(list.id), list)
+  sharedListCacheLoadedForUsers.add(userKey)
+  persistSharedListCacheForUser(userKey)
+}
+
+function updateSharedListItem(list, itemId, changes) {
+  if (!list) return list
+  return {
+    ...list,
+    items: list.items.map((item) => (
+      String(item.id) === String(itemId) ? { ...item, ...changes } : item
+    )),
+  }
+}
 
 async function fetchSharedListCatalogSearch(query, signal) {
   const params = new URLSearchParams({
@@ -38,8 +134,8 @@ async function fetchSharedListCatalogSearch(query, signal) {
     fetchImpl: customerApiFetch,
   }
   const payload = await fetchSharedListCatalogWithFallback(
-    () => fetchCachedCatalogResponse(apiUrl(`/products/search?${params.toString()}`), requestOptions),
     () => fetchCachedCatalogResponse(apiUrl(`/products?${params.toString()}`), requestOptions),
+    () => fetchCachedCatalogResponse(apiUrl(`/products/search?${params.toString()}`), requestOptions),
   )
   return Array.isArray(payload) ? payload : payload?.data || []
 }
@@ -132,10 +228,17 @@ export default function SharedListsPage() {
   const [searchParams] = useSearchParams()
   const inviteFromUrl = searchParams.get('invite') || ''
   const requestedListId = searchParams.get('list') || ''
+  const cachedSharedLists = user?.id ? readSharedListCacheForUser(user.id) : null
+  const initialLists = cachedSharedLists?.lists || []
+  const initialSelectedList = initialLists.find((list) => list.id === requestedListId) || initialLists[0]
+  const initialSelectedListDetails = initialSelectedList
+    ? cachedSharedLists?.details.get(String(initialSelectedList.id)) || null
+    : null
   const handledInvite = useRef('')
-  const [lists, setLists] = useState([])
-  const [selectedListId, setSelectedListId] = useState('')
-  const [selectedList, setSelectedList] = useState(null)
+  const initialUserId = useRef(user?.id)
+  const [lists, setLists] = useState(initialLists)
+  const [selectedListId, setSelectedListId] = useState(initialSelectedList?.id || '')
+  const [selectedList, setSelectedList] = useState(initialSelectedListDetails)
   const [newListName, setNewListName] = useState('')
   const [inviteCode, setInviteCode] = useState('')
   const [inviteOpen, setInviteOpen] = useState(false)
@@ -146,6 +249,8 @@ export default function SharedListsPage() {
   const [itemName, setItemName] = useState('')
   const [duplicateItem, setDuplicateItem] = useState(null)
   const [pendingMembershipAction, setPendingMembershipAction] = useState(null)
+  const [pendingDeleteList, setPendingDeleteList] = useState(null)
+  const [creatingList, setCreatingList] = useState(false)
   const [itemSuggestions, setItemSuggestions] = useState([])
   const [selectedItemProduct, setSelectedItemProduct] = useState(null)
   const [itemSearchLoading, setItemSearchLoading] = useState(false)
@@ -154,19 +259,25 @@ export default function SharedListsPage() {
   const [highlightedItemIndex, setHighlightedItemIndex] = useState(0)
   const [quantity, setQuantity] = useState(1)
   const [quantityDrafts, setQuantityDrafts] = useState({})
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(!cachedSharedLists)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [copyShareNotice, setCopyShareNotice] = useState('')
   const copyShareNoticeTimeout = useRef(null)
+  const inviteErrorTimeout = useRef(null)
   const itemSearchRef = useRef(null)
+  const itemFormRevision = useRef(0)
   const itemOptionRefs = useRef([])
   const [catalogProductsByItemId, setCatalogProductsByItemId] = useState({})
   const [catalogLookupStatuses, setCatalogLookupStatuses] = useState({})
   const [catalogLookupRetryKey, setCatalogLookupRetryKey] = useState(0)
   const requestedItemLookups = useRef(new Set())
   const pendingSharedListRemovals = useRef(new Set())
+  const pendingSharedListItemUpdates = useRef(new Map())
+  const pendingSharedListItemWrites = useRef(new Map())
+  const sharedListItemUpdateSequences = useRef(new Map())
+  const creatingListRef = useRef(false)
   const showCopyShareNotice = (message) => {
     if (copyShareNoticeTimeout.current) window.clearTimeout(copyShareNoticeTimeout.current)
     setCopyShareNotice(message)
@@ -176,8 +287,24 @@ export default function SharedListsPage() {
     }, 3000)
   }
 
+  const clearInviteErrorTimeout = () => {
+    if (!inviteErrorTimeout.current) return
+    window.clearTimeout(inviteErrorTimeout.current)
+    inviteErrorTimeout.current = null
+  }
+
+  const showTemporaryInviteError = (message) => {
+    clearInviteErrorTimeout()
+    setError(message)
+    inviteErrorTimeout.current = window.setTimeout(() => {
+      setError((currentError) => currentError === message ? '' : currentError)
+      inviteErrorTimeout.current = null
+    }, 5000)
+  }
+
   useEffect(() => () => {
     if (copyShareNoticeTimeout.current) window.clearTimeout(copyShareNoticeTimeout.current)
+    if (inviteErrorTimeout.current) window.clearTimeout(inviteErrorTimeout.current)
   }, [])
 
   const itemLookupKey = JSON.stringify((selectedList?.items || []).map((item) => ({
@@ -348,18 +475,17 @@ export default function SharedListsPage() {
         const fetchSearchResults = async (search) => {
           return fetchSharedListCatalogSearch(search, controller.signal)
         }
-        const [results, supermarkets] = await Promise.all([
-          fetchSearchResults(query),
-          fetchCachedCatalogResponse(apiUrl('/supermarkets'), {
-            signal: controller.signal,
-            ttlMs: 300_000,
-            fetchImpl: customerApiFetch,
-          }).catch((error) => {
-            if (error.name === 'AbortError') throw error
+        const supermarketsPromise = fetchCachedCatalogResponse(apiUrl('/supermarkets'), {
+          signal: controller.signal,
+          ttlMs: 300_000,
+          fetchImpl: customerApiFetch,
+        }).catch((error) => {
+          if (error.name !== 'AbortError') {
             console.error('Could not load supermarkets for product search results', error)
-            return []
-          }),
-        ])
+          }
+          return []
+        })
+        const results = await fetchSearchResults(query)
         if (!active) return
 
         let matches = normalizeSharedListSearchResults(results, query)
@@ -380,7 +506,7 @@ export default function SharedListsPage() {
             matches = normalizeSharedListSearchResults(successfulResults, query)
           }
         }
-        matches = attachSharedListSearchSupermarkets(matches, supermarkets)
+        matches = attachSharedListSearchSupermarkets(matches, [])
         matches.sort((left, right) => (
           getSearchRelevance(left.name, query) - getSearchRelevance(right.name, query)
           || Number(right.currentPrice > 0) - Number(left.currentPrice > 0)
@@ -388,6 +514,11 @@ export default function SharedListsPage() {
         ))
         setItemSuggestions(matches)
         setItemMenuOpen(matches.length > 0)
+        setItemSearchLoading(false)
+
+        const supermarkets = await supermarketsPromise
+        if (!active || !matches.length || !supermarkets.length) return
+        setItemSuggestions(attachSharedListSearchSupermarkets(matches, supermarkets))
       } catch (searchError) {
         if (!active || searchError.name === 'AbortError') return
         console.error('Error searching products for shared shopping list', searchError)
@@ -424,6 +555,8 @@ export default function SharedListsPage() {
   }, [highlightedItemIndex, itemMenuOpen])
 
   useEffect(() => {
+    if (initialUserId.current === user?.id) return
+    initialUserId.current = user?.id
     setLists([])
     setSelectedListId('')
     setSelectedList(null)
@@ -464,6 +597,28 @@ export default function SharedListsPage() {
     }
     return payload
   }, [accessToken])
+
+  const preloadListDetails = useCallback((listData, activeListId) => {
+    if (!user?.id) return
+    const cachedLists = sharedListDetailsByUser.get(user.id)
+    const queue = listData.filter((list) => (
+      String(list.id) !== String(activeListId)
+      && !cachedLists?.has(String(list.id))
+    ))
+    const loadNext = async () => {
+      const list = queue.shift()
+      if (!list) return
+      try {
+        const detail = await request(`/shared-lists/${encodeURIComponent(list.id)}`)
+        cacheSharedListForUser(user.id, detail)
+      } catch (error) {
+        console.error('Could not preload shared-list details', { listId: list.id, error })
+      }
+      await loadNext()
+    }
+    const workerCount = Math.min(2, queue.length)
+    if (workerCount) void Promise.all(Array.from({ length: workerCount }, loadNext))
+  }, [request, user?.id])
 
   useEffect(() => {
     if (!inviteOpen) {
@@ -512,8 +667,9 @@ export default function SharedListsPage() {
   const loadLists = useCallback(async () => {
     const data = await request('/shared-lists')
     setLists(data)
+    cacheSharedListsForUser(user?.id, data)
     return data
-  }, [request])
+  }, [request, user])
 
   const loadList = useCallback(async (listId) => {
     if (!listId) {
@@ -521,23 +677,46 @@ export default function SharedListsPage() {
       return null
     }
     const data = await request(`/shared-lists/${encodeURIComponent(listId)}`)
+    cacheSharedListForUser(user?.id, data)
     setSelectedList(data)
     return data
-  }, [request])
+  }, [request, user?.id])
 
   useEffect(() => {
-    if (authLoading || !accessToken) return undefined
+    if (!accessToken) return undefined
     let active = true
-    setLoading(true)
+    if (user?.id && sharedListsByUser.has(user.id)) {
+      const cachedLists = sharedListsByUser.get(user.id)
+      setLists(cachedLists)
+      setSelectedListId((current) => (
+        cachedLists.some((list) => list.id === requestedListId)
+          ? requestedListId
+          : cachedLists.some((list) => list.id === current)
+            ? current
+            : cachedLists[0]?.id || ''
+      ))
+      setLoading(false)
+      preloadListDetails(
+        cachedLists,
+        cachedLists.some((list) => list.id === requestedListId)
+          ? requestedListId
+          : cachedLists[0]?.id || '',
+      )
+    } else {
+      setLoading(true)
+    }
     request('/shared-lists')
       .then((data) => {
         if (!active) return
+      cacheSharedListsForUser(user?.id, data)
         setLists(data)
         setSelectedListId((current) => (
           data.some((list) => list.id === requestedListId)
             ? requestedListId
             : current || data[0]?.id || ''
         ))
+        const initialSelectedList = data.find((list) => list.id === requestedListId) || data[0]
+        preloadListDetails(data, initialSelectedList?.id || '')
         setError('')
       })
       .catch((loadError) => {
@@ -549,7 +728,7 @@ export default function SharedListsPage() {
     return () => {
       active = false
     }
-  }, [accessToken, authLoading, requestedListId, request])
+  }, [accessToken, preloadListDetails, requestedListId, request, user?.id])
 
   useEffect(() => {
     if (!accessToken || !inviteFromUrl || handledInvite.current === inviteFromUrl) return
@@ -579,35 +758,74 @@ export default function SharedListsPage() {
   }, [accessToken, inviteFromUrl, loadLists, navigate, request])
 
   useEffect(() => {
+    if (selectedListId.startsWith('pending-')) return undefined
     if (!selectedListId || !accessToken) {
       setSelectedList(null)
       return undefined
     }
+    const cachedList = sharedListDetailsByUser.get(user?.id)?.get(String(selectedListId))
+    if (cachedList) setSelectedList(cachedList)
     let active = true
-    const refresh = () => request(`/shared-lists/${encodeURIComponent(selectedListId)}`)
-      .then((data) => {
+    let refreshInFlight = false
+    const refresh = async () => {
+      if (!active || document.visibilityState !== 'visible' || refreshInFlight) return
+      refreshInFlight = true
+      try {
+        const data = await request(`/shared-lists/${encodeURIComponent(selectedListId)}`)
         if (!active) return
-        const itemIds = new Set((data.items || []).map((item) => item.id))
+        const refreshedItems = [...(data.items || [])]
+        for (const [writeId, pendingWrite] of pendingSharedListItemWrites.current) {
+          if (String(pendingWrite.listId) !== String(selectedListId)) continue
+          const itemIndex = refreshedItems.findIndex((item) => String(item.id) === String(pendingWrite.item.id))
+          if (pendingWrite.kind === 'new') {
+            if (itemIndex >= 0) {
+              pendingSharedListItemWrites.current.delete(writeId)
+            } else {
+              refreshedItems.push(pendingWrite.item)
+            }
+            continue
+          }
+
+          if (itemIndex < 0) {
+            pendingSharedListItemWrites.current.delete(writeId)
+            continue
+          }
+          const serverItem = refreshedItems[itemIndex]
+          const matchesExpected = Number(serverItem.quantity) === Number(pendingWrite.expected.quantity)
+            && String(serverItem.product_id || '') === String(pendingWrite.expected.productId || '')
+          if (matchesExpected) pendingSharedListItemWrites.current.delete(writeId)
+          else refreshedItems[itemIndex] = pendingWrite.item
+        }
+        const itemIds = new Set(refreshedItems.map((item) => item.id))
         for (const itemId of pendingSharedListRemovals.current) {
           if (!itemIds.has(itemId)) pendingSharedListRemovals.current.delete(itemId)
         }
-        setSelectedList({
+        const refreshedList = {
           ...data,
-          items: (data.items || []).filter((item) => !pendingSharedListRemovals.current.has(item.id)),
-        })
-      })
-      .catch((loadError) => {
+          items: refreshedItems.filter((item) => !pendingSharedListRemovals.current.has(item.id)),
+        }
+        cacheSharedListForUser(user?.id, refreshedList)
+        setSelectedList(refreshedList)
+      } catch (loadError) {
         if (active) setError(loadError.message)
-      })
-    refresh()
-    const timer = window.setInterval(refresh, 10000)
+      } finally {
+        refreshInFlight = false
+      }
+    }
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') void refresh()
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), 30000)
     return () => {
       active = false
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
     }
-  }, [accessToken, request, selectedListId])
+  }, [accessToken, request, selectedListId, user?.id])
 
-  if (authLoading) {
+  if (authLoading && (!accessToken || !user)) {
     return <main className="flex min-h-screen items-center justify-center text-stone-600 dark:bg-stone-950 dark:text-stone-300" role="status">{t('Cargando sesión…')}</main>
   }
   if (!user) {
@@ -623,23 +841,79 @@ export default function SharedListsPage() {
 
   const createList = async (event) => {
     event.preventDefault()
-    if (!newListName.trim()) return
-    setBusy(true)
+    const name = newListName.trim()
+    if (!name || busy || creatingListRef.current) return
+    creatingListRef.current = true
+    setCreatingList(true)
+    const optimisticId = `pending-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const createdAt = new Date().toISOString()
+    const optimisticSummary = {
+      id: optimisticId,
+      name,
+      owner_user_id: user.id,
+      role: 'owner',
+      created_at: createdAt,
+      updated_at: createdAt,
+    }
+    const optimisticDetail = {
+      ...optimisticSummary,
+      invite_code: '',
+      memberCount: 1,
+      members: [{
+        user_id: user.id,
+        username: user.email || t('Usuario'),
+        role: 'owner',
+        joined_at: createdAt,
+      }],
+      items: [],
+    }
+    const previousSelectedListId = selectedListId
+    const previousSelectedList = selectedList
+    const currentLists = sharedListsByUser.get(String(user.id)) || lists
+    const optimisticLists = [optimisticSummary, ...currentLists.filter((list) => list.id !== optimisticId)]
+    cacheSharedListsForUser(user.id, optimisticLists)
+    cacheSharedListForUser(user.id, optimisticDetail)
+    setLists(optimisticLists)
+    setSelectedListId(optimisticId)
+    setSelectedList(optimisticDetail)
     setError('')
     setNotice('')
     try {
-      const list = await request('/shared-lists', {
+      const createdList = await request('/shared-lists', {
         method: 'POST',
-        body: JSON.stringify({ name: newListName }),
+        body: JSON.stringify({ name }),
       })
-      await loadLists()
+      const createdSummary = { ...createdList, role: 'owner' }
+      const latestLists = sharedListsByUser.get(String(user.id)) || optimisticLists
+      const nextLists = [
+        createdSummary,
+        ...latestLists.filter((list) => list.id !== optimisticId && list.id !== createdList.id),
+      ]
+      const createdDetail = {
+        ...createdList,
+        role: 'owner',
+        memberCount: 1,
+        members: optimisticDetail.members,
+        items: [],
+      }
+      cacheSharedListsForUser(user.id, nextLists)
+      cacheSharedListForUser(user.id, createdDetail)
+      setLists(nextLists)
+      setSelectedListId((currentId) => currentId === optimisticId ? createdList.id : currentId)
+      setSelectedList((currentList) => currentList?.id === optimisticId ? createdDetail : currentList)
       setNewListName('')
-      setSelectedListId(list.id)
-      setNotice(`${t('Se creó')} “${list.name}”.`)
+      setNotice(`${t('Se creó')} “${createdList.name}”.`)
     } catch (createError) {
+      const latestLists = sharedListsByUser.get(String(user.id)) || optimisticLists
+      const restoredLists = latestLists.filter((list) => list.id !== optimisticId)
+      cacheSharedListsForUser(user.id, restoredLists)
+      setLists(restoredLists)
+      setSelectedListId((currentId) => currentId === optimisticId ? previousSelectedListId : currentId)
+      setSelectedList((currentList) => currentList?.id === optimisticId ? previousSelectedList : currentList)
       setError(createError.message)
     } finally {
-      setBusy(false)
+      creatingListRef.current = false
+      setCreatingList(false)
     }
   }
 
@@ -652,6 +926,7 @@ export default function SharedListsPage() {
     } catch {
       normalizedInviteCode = normalizedInviteCode.replace(/^invite=/, '')
     }
+    clearInviteErrorTimeout()
     setBusy(true)
     setError('')
     setNotice('')
@@ -665,7 +940,7 @@ export default function SharedListsPage() {
       setSelectedListId(list.id)
       setNotice(`${t('Te uniste a')} “${list.name}”.`)
     } catch (joinError) {
-      setError(joinError.message)
+      showTemporaryInviteError(joinError.message)
     } finally {
       setBusy(false)
     }
@@ -674,39 +949,135 @@ export default function SharedListsPage() {
   const addItem = async (event) => {
     event.preventDefault()
     if (!selectedListId || !itemName.trim()) return
+    const listId = selectedListId
+    const itemNameToAdd = selectedItemProduct?.name || itemName.trim()
+    const quantityToAdd = Number(quantity)
+    const formRevisionAtSubmit = itemFormRevision.current
+    if (!Number.isFinite(quantityToAdd) || quantityToAdd <= 0 || quantityToAdd > 999) {
+      setError(t('La cantidad debe ser mayor que 0 y no superar 999.'))
+      return
+    }
+
+    const optimisticItemId = `pending-item-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    const updateList = (list, transform) => {
+      if (!list || String(list.id) !== String(listId)) return list
+      return transform(list)
+    }
+    let optimisticItemAdded = false
     setBusy(true)
     setError('')
     try {
-      const currentList = await request(`/shared-lists/${encodeURIComponent(selectedListId)}`)
-      setSelectedList(currentList)
+      let currentList = selectedList?.id === listId
+        ? selectedList
+        : sharedListDetailsByUser.get(String(user?.id))?.get(String(listId))
+      if (!currentList) {
+        currentList = await request(`/shared-lists/${encodeURIComponent(listId)}`)
+        cacheSharedListForUser(user?.id, currentList)
+        setSelectedList((current) => current?.id === listId ? currentList : current)
+      }
       const existingItem = getMatchingListItem(
         currentList.items || [],
         selectedItemProduct?.id,
-        selectedItemProduct?.name || itemName.trim(),
+        itemNameToAdd,
       )
       if (existingItem) {
         setDuplicateItem(existingItem)
         return
       }
 
-      await request(`/shared-lists/${encodeURIComponent(selectedListId)}/items`, {
-        method: 'POST',
-        body: JSON.stringify({
-          itemName,
-          quantity,
-          productId: selectedItemProduct?.id ? String(selectedItemProduct.id) : undefined,
-        }),
+      const now = new Date().toISOString()
+      const optimisticItem = {
+        id: optimisticItemId,
+        list_id: listId,
+        product_id: selectedItemProduct?.id ? String(selectedItemProduct.id) : null,
+        item_name: itemNameToAdd,
+        quantity: quantityToAdd,
+        is_checked: false,
+        added_by: user?.id,
+        added_by_username: currentList.members?.find((member) => String(member.user_id) === String(user?.id))?.username
+          || user?.username
+          || user?.email
+          || null,
+        created_at: now,
+        product: selectedItemProduct,
+        is_pending: true,
+      }
+      const appendOptimisticItem = (list) => ({
+        ...list,
+        items: [...list.items.filter((item) => String(item.id) !== optimisticItemId), optimisticItem],
       })
+      const cachedList = sharedListDetailsByUser.get(String(user?.id))?.get(String(listId)) || currentList
+      cacheSharedListForUser(user?.id, appendOptimisticItem(cachedList))
+      setSelectedList((current) => updateList(current, appendOptimisticItem))
+      pendingSharedListItemWrites.current.set(optimisticItemId, {
+        kind: 'new',
+        listId,
+        item: optimisticItem,
+      })
+      optimisticItemAdded = true
       setItemName('')
       setSelectedItemProduct(null)
       setDuplicateItem(null)
       setItemSuggestions([])
       setItemMenuOpen(false)
       setQuantity(1)
-      await loadList(selectedListId)
-      await loadLists()
+
+      const createdItem = await request(`/shared-lists/${encodeURIComponent(listId)}/items`, {
+        method: 'POST',
+        body: JSON.stringify({
+          itemName: itemNameToAdd,
+          quantity: quantityToAdd,
+          productId: selectedItemProduct?.id ? String(selectedItemProduct.id) : undefined,
+        }),
+      })
+      if (!createdItem?.id) throw new Error('El servidor no devolvió el artículo guardado.')
+      const savedItem = {
+        ...optimisticItem,
+        ...createdItem,
+        added_by_username: optimisticItem.added_by_username,
+        product: selectedItemProduct,
+        is_pending: false,
+      }
+      pendingSharedListItemWrites.current.set(optimisticItemId, {
+        kind: 'new',
+        listId,
+        item: savedItem,
+      })
+      const replaceOptimisticItem = (list) => {
+        const items = list.items.filter((item) => String(item.id) !== optimisticItemId)
+        const savedItemIndex = items.findIndex((item) => String(item.id) === String(savedItem.id))
+        if (savedItemIndex >= 0) items[savedItemIndex] = { ...items[savedItemIndex], ...savedItem }
+        else items.push(savedItem)
+        return { ...list, items }
+      }
+      const latestCachedList = sharedListDetailsByUser.get(String(user?.id))?.get(String(listId)) || currentList
+      cacheSharedListForUser(user?.id, updateList(latestCachedList, replaceOptimisticItem))
+      setSelectedList((current) => updateList(current, replaceOptimisticItem))
+      void loadLists().catch((refreshError) => {
+        console.error('Could not refresh shared-list summaries after adding an item', refreshError)
+      })
     } catch (addError) {
+      pendingSharedListItemWrites.current.delete(optimisticItemId)
+      if (optimisticItemAdded) {
+        const cachedList = sharedListDetailsByUser.get(String(user?.id))?.get(String(listId))
+        if (cachedList) {
+          cacheSharedListForUser(user?.id, {
+            ...cachedList,
+            items: cachedList.items.filter((item) => String(item.id) !== optimisticItemId),
+          })
+        }
+        const removeOptimisticItem = (list) => ({
+          ...list,
+          items: list.items.filter((item) => String(item.id) !== String(optimisticItemId)),
+        })
+        setSelectedList((current) => updateList(current, removeOptimisticItem))
+      }
       setError(addError.message)
+      if (itemFormRevision.current === formRevisionAtSubmit) {
+        setItemName(itemNameToAdd)
+        setSelectedItemProduct(selectedItemProduct)
+        setQuantity(quantity)
+      }
     } finally {
       setBusy(false)
     }
@@ -714,7 +1085,11 @@ export default function SharedListsPage() {
 
   const confirmAddDuplicateItem = async () => {
     if (!duplicateItem || !selectedListId) return
-    const combinedQuantity = Number(duplicateItem.quantity) + Number(quantity)
+    const listId = selectedListId
+    const itemToUpdate = duplicateItem
+    const productToLink = selectedItemProduct
+    const formRevisionAtSubmit = itemFormRevision.current
+    const combinedQuantity = Number(itemToUpdate.quantity) + Number(quantity)
     if (!Number.isFinite(combinedQuantity) || combinedQuantity > 999) {
       setError(t('La cantidad total no puede superar 999.'))
       return
@@ -722,21 +1097,65 @@ export default function SharedListsPage() {
 
     setBusy(true)
     setError('')
+    const pendingWriteId = `update:${listId}:${itemToUpdate.id}`
+    const optimisticItem = {
+      ...itemToUpdate,
+      quantity: combinedQuantity,
+      ...(productToLink?.id ? { product_id: String(productToLink.id), product: productToLink } : {}),
+      is_pending: true,
+    }
+    const expectedProductId = optimisticItem.product_id
+    const applyOptimisticUpdate = (list) => updateSharedListItem(list, itemToUpdate.id, optimisticItem)
+    const cachedList = sharedListDetailsByUser.get(String(user?.id))?.get(String(listId))
+    if (cachedList) cacheSharedListForUser(user?.id, applyOptimisticUpdate(cachedList))
+    setSelectedList((current) => current?.id === listId ? applyOptimisticUpdate(current) : current)
+    pendingSharedListItemWrites.current.set(pendingWriteId, {
+      kind: 'update',
+      listId,
+      item: optimisticItem,
+      expected: { quantity: combinedQuantity, productId: expectedProductId },
+    })
+    setItemName('')
+    setSelectedItemProduct(null)
+    setDuplicateItem(null)
+    setItemSuggestions([])
+    setItemMenuOpen(false)
+    setQuantity(1)
     try {
       await request(`/shared-lists/${encodeURIComponent(selectedListId)}/items/${encodeURIComponent(duplicateItem.id)}`, {
         method: 'PATCH',
-        body: JSON.stringify({ quantity: combinedQuantity }),
+        body: JSON.stringify({
+          quantity: combinedQuantity,
+          ...(productToLink?.id ? { productId: String(productToLink.id) } : {}),
+        }),
       })
-      setItemName('')
-      setSelectedItemProduct(null)
-      setDuplicateItem(null)
-      setItemSuggestions([])
-      setItemMenuOpen(false)
-      setQuantity(1)
-      await loadList(selectedListId)
-      await loadLists()
+      const savedItem = { ...optimisticItem, is_pending: false }
+      pendingSharedListItemWrites.current.set(pendingWriteId, {
+        kind: 'update',
+        listId,
+        item: savedItem,
+        expected: { quantity: combinedQuantity, productId: expectedProductId },
+      })
+      const applySavedUpdate = (list) => updateSharedListItem(list, itemToUpdate.id, savedItem)
+      const latestCachedList = sharedListDetailsByUser.get(String(user?.id))?.get(String(listId))
+      if (latestCachedList) cacheSharedListForUser(user?.id, applySavedUpdate(latestCachedList))
+      setSelectedList((current) => current?.id === listId ? applySavedUpdate(current) : current)
+      void loadLists().catch((refreshError) => {
+        console.error('Could not refresh shared-list summaries after updating an item', refreshError)
+      })
     } catch (addError) {
+      pendingSharedListItemWrites.current.delete(pendingWriteId)
+      const restoreItem = { ...itemToUpdate, is_pending: false }
+      const restorePreviousItem = (list) => updateSharedListItem(list, itemToUpdate.id, restoreItem)
+      const latestCachedList = sharedListDetailsByUser.get(String(user?.id))?.get(String(listId))
+      if (latestCachedList) cacheSharedListForUser(user?.id, restorePreviousItem(latestCachedList))
+      setSelectedList((current) => current?.id === listId ? restorePreviousItem(current) : current)
       setError(addError.message)
+      if (itemFormRevision.current === formRevisionAtSubmit) {
+        setItemName(productToLink?.name || itemToUpdate.item_name)
+        setSelectedItemProduct(productToLink)
+        setQuantity(quantity)
+      }
     } finally {
       setBusy(false)
     }
@@ -744,13 +1163,46 @@ export default function SharedListsPage() {
 
   const updateItem = async (item, changes) => {
     setError('')
+    const listId = selectedListId
+    const isCheckedUpdate = typeof changes.isChecked === 'boolean'
+    const updateKey = `${listId}:${item.id}`
+    let updateSequence = 0
+
+    if (isCheckedUpdate) {
+      updateSequence = (sharedListItemUpdateSequences.current.get(updateKey) || 0) + 1
+      sharedListItemUpdateSequences.current.set(updateKey, updateSequence)
+      setSelectedList((current) => (
+        current?.id === listId
+          ? updateSharedListItem(current, item.id, { is_checked: changes.isChecked })
+          : current
+      ))
+      const cachedList = sharedListDetailsByUser.get(user?.id)?.get(String(listId))
+      if (cachedList) {
+        cacheSharedListForUser(
+          user?.id,
+          updateSharedListItem(cachedList, item.id, { is_checked: changes.isChecked }),
+        )
+      }
+    }
+
+    const writeUpdate = () => request(`/shared-lists/${encodeURIComponent(listId)}/items/${encodeURIComponent(item.id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(changes),
+    })
+    const previousUpdate = isCheckedUpdate
+      ? pendingSharedListItemUpdates.current.get(updateKey)
+      : null
+    const updateRequest = previousUpdate
+      ? previousUpdate.catch(() => {}).then(writeUpdate)
+      : writeUpdate()
+    if (isCheckedUpdate) pendingSharedListItemUpdates.current.set(updateKey, updateRequest)
+
     try {
-      await request(`/shared-lists/${encodeURIComponent(selectedListId)}/items/${encodeURIComponent(item.id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify(changes),
-      })
-      await loadList(selectedListId)
-      await loadLists()
+      await updateRequest
+      if (!isCheckedUpdate) {
+        await loadList(listId)
+        await loadLists()
+      }
       if (Object.hasOwn(changes, 'quantity')) {
         setQuantityDrafts((current) => {
           const next = { ...current }
@@ -760,6 +1212,25 @@ export default function SharedListsPage() {
       }
     } catch (updateError) {
       setError(updateError.message)
+      if (isCheckedUpdate && sharedListItemUpdateSequences.current.get(updateKey) === updateSequence) {
+        try {
+          const currentList = await request(`/shared-lists/${encodeURIComponent(listId)}`)
+          if (sharedListItemUpdateSequences.current.get(updateKey) === updateSequence) {
+            cacheSharedListForUser(user?.id, currentList)
+            setSelectedList((current) => current?.id === listId ? currentList : current)
+          }
+        } catch (refreshError) {
+          console.error('Could not restore shared-list state after a failed item update', refreshError)
+        }
+      }
+    } finally {
+      if (
+        isCheckedUpdate
+        && pendingSharedListItemUpdates.current.get(updateKey) === updateRequest
+      ) {
+        pendingSharedListItemUpdates.current.delete(updateKey)
+        sharedListItemUpdateSequences.current.delete(updateKey)
+      }
     }
   }
 
@@ -808,6 +1279,7 @@ export default function SharedListsPage() {
     const nextLists = lists.filter((currentList) => currentList.id !== list.id)
     const nextSelectedListId = nextLists[0]?.id || ''
 
+    cacheSharedListsForUser(user?.id, nextLists)
     setLists(nextLists)
     if (wasSelected) {
       setSelectedListId(nextSelectedListId)
@@ -820,9 +1292,11 @@ export default function SharedListsPage() {
       await request(`/shared-lists/${encodeURIComponent(list.id)}`, { method: 'DELETE' })
       setNotice(`${t('Se eliminó')} “${list.name}”.`)
     } catch (deleteError) {
-      setLists((currentLists) => currentLists.some((currentList) => currentList.id === list.id)
-        ? currentLists
-        : [...currentLists, list])
+      const restoredLists = lists.some((currentList) => currentList.id === list.id)
+        ? lists
+        : [...lists, list]
+      setLists(restoredLists)
+      cacheSharedListsForUser(user?.id, restoredLists)
       if (wasSelected) {
         setSelectedListId((currentId) => currentId === nextSelectedListId ? list.id : currentId)
         setSelectedList((currentList) => currentList || selectedList)
@@ -831,6 +1305,13 @@ export default function SharedListsPage() {
     } finally {
       setBusy(false)
     }
+  }
+
+  const confirmPendingDelete = () => {
+    if (!pendingDeleteList) return
+    const listToDelete = pendingDeleteList
+    setPendingDeleteList(null)
+    void deleteList(listToDelete)
   }
 
   const removeListMember = async (member) => {
@@ -970,8 +1451,8 @@ export default function SharedListsPage() {
               <h2 className="font-bold">{t('Crear una lista')}</h2>
               <label className="sr-only" htmlFor="new-shared-list-name">{t('Nombre de la lista')}</label>
               <input id="new-shared-list-name" className={inputClass} maxLength={80} value={newListName} onChange={(event) => setNewListName(event.target.value)} placeholder={t('Ej.: Compra del fin de semana')} />
-              <button disabled={busy || !newListName.trim()} className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-sky-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-50">
-                {busy ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <ListPlus className="h-4 w-4" />} {t('Crear lista')}
+              <button disabled={busy || creatingList || !newListName.trim()} className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-sky-700 px-4 py-2.5 text-sm font-bold text-white hover:bg-sky-800 disabled:cursor-not-allowed disabled:opacity-50">
+                <ListPlus className="h-4 w-4" /> {t('Crear lista')}
               </button>
             </form>
 
@@ -995,7 +1476,7 @@ export default function SharedListsPage() {
                         <span className="mt-1 block text-xs text-stone-500">{t(list.role === 'owner' ? 'Propietario' : 'Compartida')}</span>
                       </button>
                       {list.role === 'owner' && (
-                        <button type="button" onClick={() => deleteList(list)} disabled={busy} aria-label={`${t('Eliminar lista')} ${list.name}`} title={t('Eliminar lista')} className="rounded-lg p-2 text-stone-400 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-rose-950/40">
+                        <button type="button" onClick={() => setPendingDeleteList(list)} disabled={busy} aria-label={`${t('Eliminar lista')} ${list.name}`} title={t('Eliminar lista')} className="inline-flex items-center gap-1 rounded-lg px-2 py-2 text-xs font-semibold text-stone-500 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-rose-950/40">
                           <Trash2 className="h-4 w-4" aria-hidden="true" />
                         </button>
                       )}
@@ -1122,6 +1603,7 @@ export default function SharedListsPage() {
                         if (itemSuggestions.length && !selectedItemProduct) setItemMenuOpen(true)
                       }}
                       onChange={(event) => {
+                        itemFormRevision.current += 1
                         setItemName(event.target.value)
                         setSelectedItemProduct(null)
                       }}
@@ -1203,7 +1685,10 @@ export default function SharedListsPage() {
                     )}
                   </div>
                   <label className="sr-only" htmlFor="shared-list-item-quantity">{t('Cantidad')}</label>
-                  <input id="shared-list-item-quantity" className={inputClass} type="number" min="0.01" max="999" step="any" value={quantity} onChange={(event) => setQuantity(event.target.value)} />
+                  <input id="shared-list-item-quantity" className={inputClass} type="number" min="0.01" max="999" step="any" value={quantity} onChange={(event) => {
+                    itemFormRevision.current += 1
+                    setQuantity(event.target.value)
+                  }} />
                   <button disabled={busy || !itemName.trim()} className="col-span-full inline-flex items-center justify-center gap-1 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-emerald-700 disabled:opacity-50 sm:col-span-1"><Plus className="h-4 w-4" /> {t('Agregar')}</button>
                 </form>
                 {duplicateItem && (
@@ -1272,16 +1757,19 @@ export default function SharedListsPage() {
                     const addedByUsername = item.added_by_username
                       || selectedList.members?.find((member) => String(member.user_id) === String(item.added_by))?.username
                     return (
-                    <li key={item.id} className="grid grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-x-3 gap-y-3 py-4 sm:flex sm:flex-row sm:items-center">
-                      <input type="checkbox" checked={item.is_checked} onChange={(event) => updateItem(item, { isChecked: event.target.checked })} aria-label={`${t('Marcar')} ${item.item_name} ${t('como')} ${t(item.is_checked ? 'pendiente' : 'comprado')}`} className="h-4 w-4 accent-sky-700" />
+                    <li key={item.id} aria-busy={item.is_pending || undefined} className="grid grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-x-3 gap-y-3 py-4 sm:flex sm:flex-row sm:items-center">
+                      <input type="checkbox" checked={item.is_checked} disabled={item.is_pending} onChange={(event) => updateItem(item, { isChecked: event.target.checked })} aria-label={`${t('Marcar')} ${item.item_name} ${t('como')} ${t(item.is_checked ? 'pendiente' : 'comprado')}`} className="h-4 w-4 accent-sky-700 disabled:opacity-50" />
                       <ProductImage
                         src={productImage}
                         alt={item.item_name}
                         productName={productNotFound ? item.item_name : product?.name || item.item_name}
-                        className="h-14 w-14 shrink-0 rounded-xl border border-stone-200 bg-white p-1 dark:border-stone-700 dark:bg-stone-900"
+                        className={`h-14 w-14 shrink-0 rounded-xl border border-stone-200 bg-white p-1 transition duration-200 dark:border-stone-700 dark:bg-stone-900 ${item.is_checked ? 'grayscale opacity-60' : ''}`}
                       />
                       <div className="contents sm:flex sm:min-w-0 sm:flex-1 sm:flex-col">
-                        <p className={`min-w-0 break-words text-sm font-bold sm:truncate ${item.is_checked ? 'text-stone-400 line-through' : ''}`}>{translateProductName(productNotFound ? item.item_name : product?.name || item.item_name)}</p>
+                        <p className={`min-w-0 break-words text-sm font-bold sm:truncate ${item.is_checked ? 'text-stone-400 line-through' : ''}`}>
+                          {translateProductName(productNotFound ? item.item_name : product?.name || item.item_name)}
+                          {item.is_pending && <span className="ml-2 inline-flex items-center gap-1 text-xs font-medium text-stone-500"><LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />{t('Guardando…')}</span>}
+                        </p>
                         <div className="col-span-full grid grid-cols-2 gap-x-3 gap-y-2 text-xs sm:flex sm:flex-wrap sm:gap-x-6 sm:gap-y-2">
                           {productNotFound ? (
                             <p className="col-span-full w-full font-medium text-stone-600 dark:text-stone-400">
@@ -1359,9 +1847,10 @@ export default function SharedListsPage() {
                               updateItem(item, { quantity: event.target.value })
                             }
                           }}
+                          disabled={item.is_pending}
                           className="w-20 rounded-lg border border-stone-300 bg-white px-2 py-1.5 text-right text-sm dark:border-stone-700 dark:bg-stone-950"
                         />
-                        <button type="button" onClick={() => removeItem(item.id)} aria-label={`${t('Quitar')} ${item.item_name}`} className="rounded-lg p-2 text-stone-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40"><Trash2 className="h-4 w-4" /></button>
+                        <button type="button" disabled={item.is_pending} onClick={() => removeItem(item.id)} aria-label={`${t('Quitar')} ${item.item_name}`} className="rounded-lg p-2 text-stone-400 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50 dark:hover:bg-rose-950/40"><Trash2 className="h-4 w-4" /></button>
                       </div>
                     </li>
                   )})}
@@ -1397,6 +1886,51 @@ export default function SharedListsPage() {
           </section>
         </div>
       </div>
+      {pendingDeleteList && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-stone-950/50 p-4 backdrop-blur-sm"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !busy) setPendingDeleteList(null)
+          }}
+        >
+          <section
+            className="w-full max-w-sm rounded-xl border border-stone-200 bg-white p-5 shadow-2xl dark:border-stone-700 dark:bg-stone-900"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="delete-shared-list-title"
+            aria-describedby="delete-shared-list-description"
+          >
+            <h2 id="delete-shared-list-title" className="text-base font-bold text-stone-900 dark:text-stone-100">
+              {t('¿Eliminar esta lista?')}
+            </h2>
+            <p id="delete-shared-list-description" className="mt-2 text-sm text-stone-600 dark:text-stone-300">
+              {pendingDeleteList.name} · {t('Esta acción no se puede deshacer.')}
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteList(null)}
+                disabled={busy}
+                className="rounded-xl border border-stone-300 bg-white px-4 py-2.5 text-sm font-semibold text-stone-700 hover:bg-stone-100 disabled:opacity-50 dark:border-stone-700 dark:bg-stone-900 dark:text-stone-200 dark:hover:bg-stone-800"
+              >
+                {t('Cancelar')}
+              </button>
+              <button
+                type="button"
+                onClick={confirmPendingDelete}
+                disabled={busy}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-bold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {busy
+                  ? <LoaderCircle className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  : <Trash2 className="h-4 w-4" aria-hidden="true" />}
+                {busy ? t('Procesando…') : t('Eliminar')}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       {pendingMembershipAction && selectedList && (
         <div
           className="fixed inset-0 z-[70] flex items-center justify-center bg-stone-950/50 p-4 backdrop-blur-sm"

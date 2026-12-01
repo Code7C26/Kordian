@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, BarChart3, Heart, Loader2 } from 'lucide-react';
 import { Link, useNavigate } from 'react-router-dom';
-import { apiUrl } from '../config/api.js';
+import { apiUrl, customerApiFetch } from '../config/api.js';
 import { buildFavoriteProductsQueries } from '../utils/catalogQuery.js';
 import { Header } from '../components/Header.jsx';
 import LoginRequiredNotice from '../components/LoginRequiredNotice.jsx'
@@ -20,6 +20,7 @@ export default function FavoritesPage() {
   const { user, loading: authLoading, favorites, favoritesLoading, toggleFavorite, favoritesError } = useCustomerAuth();
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('arprice_theme') === 'dark');
   const [products, setProducts] = useState([]);
+  const productsRef = useRef(products);
   const [categories, setCategories] = useState([]);
   const [supermarkets, setSupermarkets] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -27,9 +28,16 @@ export default function FavoritesPage() {
   const translateProductName = useProductNameTranslator(products.map((product) => product.name));
 
   useEffect(() => {
+    productsRef.current = products;
+  }, [products]);
+
+  useEffect(() => {
     let cancelled = false;
 
-    fetchCachedCatalogResponse(apiUrl('/categories'), { ttlMs: 300_000 })
+    fetchCachedCatalogResponse(apiUrl('/categories'), {
+      ttlMs: 300_000,
+      fetchImpl: customerApiFetch,
+    })
       .then((result) => {
         if (!cancelled) setCategories(Array.isArray(result) ? result : []);
       })
@@ -37,7 +45,10 @@ export default function FavoritesPage() {
         console.error('Categories could not be loaded on the favorites page', categoryError);
       });
 
-    fetchCachedCatalogResponse(apiUrl('/supermarkets'), { ttlMs: 300_000 })
+    fetchCachedCatalogResponse(apiUrl('/supermarkets'), {
+      ttlMs: 300_000,
+      fetchImpl: customerApiFetch,
+    })
       .then((result) => {
         if (!cancelled) setSupermarkets(Array.isArray(result) ? result : []);
       })
@@ -58,16 +69,28 @@ export default function FavoritesPage() {
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     if (authLoading || favoritesLoading || !user || !favorites.length) {
       setProducts([]);
       setIsLoading(false);
       return () => {
         cancelled = true;
+        controller.abort();
       };
     }
 
     const productsUrls = buildFavoriteProductsQueries(favorites)
       .map((query) => apiUrl(`/products?${query.toString()}`));
+    const loadedProductIds = new Set(productsRef.current.map((product) => String(product.id)));
+    if (favorites.every((favoriteId) => loadedProductIds.has(String(favoriteId)))) {
+      setError('');
+      setIsLoading(false);
+      return () => {
+        cancelled = true;
+        controller.abort();
+      };
+    }
+
     const cachedPayloads = productsUrls.map((url) => readCachedCatalogResponse(url));
     const hasCompleteCache = cachedPayloads.every((payload) => payload !== null);
     if (hasCompleteCache) {
@@ -81,7 +104,8 @@ export default function FavoritesPage() {
     setError('');
     const timeoutId = window.setTimeout(() => {
       if (!cancelled) {
-        setError('La carga del catálogo tomó demasiado tiempo');
+        controller.abort(new DOMException('Favorites catalog request timed out', 'TimeoutError'))
+        if (!hasCompleteCache) setError('La carga del catálogo tomó demasiado tiempo');
         setIsLoading(false);
       }
     }, 10000);
@@ -89,14 +113,22 @@ export default function FavoritesPage() {
     async function loadProducts() {
       try {
         const payloads = await Promise.all(
-          productsUrls.map((url) => fetchCachedCatalogResponse(url)),
+          productsUrls.map((url) => fetchCachedCatalogResponse(url, {
+            signal: controller.signal,
+            fetchImpl: customerApiFetch,
+          })),
         );
         const catalog = payloads.flatMap((payload) => (
           Array.isArray(payload) ? payload : payload?.data || []
         ));
         if (!cancelled) setProducts(catalog);
       } catch (loadError) {
-        if (!cancelled) setError(loadError.message || 'No se pudieron cargar los productos');
+        if (cancelled || loadError.name === 'AbortError' || loadError.name === 'TimeoutError') return;
+        if (hasCompleteCache) {
+          console.error('Favorite products could not be refreshed; showing cached results', loadError);
+        } else {
+          setError(loadError.message || 'No se pudieron cargar los productos');
+        }
       } finally {
         if (!cancelled) {
           window.clearTimeout(timeoutId);
@@ -109,6 +141,7 @@ export default function FavoritesPage() {
     return () => {
       cancelled = true;
       window.clearTimeout(timeoutId);
+      controller.abort();
     };
   }, [authLoading, favorites, favoritesLoading, user]);
 

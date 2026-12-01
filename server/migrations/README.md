@@ -429,6 +429,13 @@ group by decision
 order by decision;
 ```
 
+Para evitar que cada análisis de precios lea todo `price_update_log`, aplicar
+`20261201_price_update_log_target_lookup.sql` antes de desplegar el backend que
+usa el RPC `get_product_price_status_refresh_history`. La migración crea un
+índice GIN sobre `changes` y limita la búsqueda a los productos del lote. El
+worker mantiene su cadencia corta mientras procesa trabajo, espera 60 segundos
+cuando la cola está vacía y se despierta inmediatamente al encolar productos.
+
 ## Cargar categorías y subcategorías
 
 1. Abrir el SQL Editor del proyecto Supabase.
